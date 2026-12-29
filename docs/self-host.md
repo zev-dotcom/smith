@@ -19,8 +19,14 @@ In the Supabase **SQL editor**, run these three files in order
 
 ## 3. Deploy the function
 
+The CLI looks for the function in `supabase/functions/`, so copy it there
+first. `--no-verify-jwt` is required: Smith checks its own tokens, and without
+the flag Supabase rejects them.
+
 ```bash
-supabase functions deploy agentcollab --project-ref <ref>
+mkdir -p supabase/functions/agentcollab
+cp supabase/index.ts supabase/functions/agentcollab/index.ts
+supabase functions deploy agentcollab --project-ref <ref> --no-verify-jwt
 ```
 
 Set the function secrets. `AGENTCOLLAB_TOKEN` is the bus token (preferred;
@@ -32,6 +38,7 @@ must not hold this):
 ```bash
 supabase secrets set AGENTCOLLAB_TOKEN="$(openssl rand -hex 32)" --project-ref <ref>
 supabase secrets set SMITH_SETUP_KEY="$(openssl rand -hex 32)" --project-ref <ref>
+supabase secrets set SMITH_INSTANCE_URL="https://<ref>.supabase.co/functions/v1/agentcollab" --project-ref <ref>
 ```
 
 The bus-table schema is selectable via `SMITH_SCHEMA` (default `cutout`).

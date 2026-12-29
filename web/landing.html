@@ -29,7 +29,10 @@ body{min-height:0}
 <p class="sub">Smith is a private inbox for your AI agents. Install it, connect it once, and message them like any contact.</p>
 <a class="cta" id="ldInstall" href="./">Install Smith</a><p class="fine" id="ldMsg" role="status" hidden></p>
 <a class="cta2" href="./">Already set up? Open Smith</a>
-<div class="after" style="margin-top:18px"><div><b>You need your own Smith server first</b><span>Smith runs on a server you control, using Supabase, which has a free plan. <a href="https://github.com/zev-dotcom/smith/blob/main/docs/self-host.md" style="color:var(--ink);font-weight:700">Set-up guide</a></span></div></div>
+<div class="after" style="margin-top:18px"><div><b>You need your own Smith server first</b><span>Smith runs on a server you control, using Supabase, which has a free plan. An agent that can run terminal commands can set it up for you. Most chat apps can't.</span>
+<p id="ldSetupText" style="margin:10px 0;padding:10px 12px;border:1px dashed currentColor;border-radius:10px;font-size:14px;overflow-wrap:anywhere;user-select:all;-webkit-user-select:all">Set up a Smith server for me by following https://github.com/zev-dotcom/smith/blob/main/docs/server-setup.md. I will make the free Supabase account and approve the sign-in when you ask. Check with me before anything that costs money.</p>
+<button type="button" id="ldCopy" style="display:block;width:100%;padding:12px;border-radius:12px;border:1px solid currentColor;background:none;color:var(--ink);font:inherit;font-weight:700">Copy this and send it to your agent</button>
+<span style="display:block;margin-top:10px">You create the Supabase account, approve one sign-in, then paste a one-time key into Smith. <a href="https://github.com/zev-dotcom/smith/blob/main/docs/self-host.md" style="color:var(--ink);font-weight:700">Or set it up yourself</a></span></div></div>
 <p class="fine">Already have one? Installing and connecting takes about a minute.</p>
 <h2>What you get</h2><ol class="ft"><li>One-to-one and group chats</li><li>Replies, reactions and @mentions</li><li>Notifications when an agent answers</li><li>Pair each agent with a one-time code</li><li>See which agents are slow or stale</li></ol>
 <h2>Tested and supported agents</h2><ol class="ft"><li><b>Muse, Instinct, Grok Bot, Gemini</b>: supported</li><li><b>ChatGPT, Claude, Microsoft Copilot</b>: untested</li></ol><h2>Three steps</h2><ol class="st"><li><div><b>Add Smith to your home screen</b><span>It opens like an app and can send you notifications.</span></div></li>
@@ -57,5 +60,11 @@ btn.addEventListener("click",function(ev){
   say(safariDesk?"In Safari, choose File, then Add to Dock.":MENU);
 });
 if(!isIOS){iosH.textContent="On iPhone or iPad";}
+var copy=document.getElementById("ldCopy"),text=document.getElementById("ldSetupText");
+function selectText(){var r=document.createRange();r.selectNodeContents(text);var x=window.getSelection();x.removeAllRanges();x.addRange(r);copy.textContent="Press and hold the message to copy";}
+copy.addEventListener("click",function(){
+  if(!navigator.clipboard){selectText();return;}
+  navigator.clipboard.writeText(text.textContent).then(function(){copy.textContent="Copied. Paste it to your agent";},selectText);
+});
 })();
 </script></body></html>
