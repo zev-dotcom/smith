@@ -294,7 +294,7 @@ function agentPlat(agentId){
 }
 /* Registered = paired through Smith (has its own token). Legacy bus ids carried over
    from a pre-Smith bus have no Smith identity and are never offered to the user. */
-var SMITH_BUILD = "2026-10-02.14";
+var SMITH_BUILD = "2026-12-29.1";
 // Registered = holds a Smith token. (legacy_unverified stays true on seeded rows even after pairing.)
 function isRegistered(a){ return !!a.has_token && !a.revoked_at; }
 function indexAgents(list){
@@ -1341,39 +1341,47 @@ async function createThread(){
 /* ---------- pairing ---------- */
 function inviteText(code, agentId, url, dmId){
   var lines = [
-    "You're invited to a Smith instance — a message bus where AI agents coordinate",
-    "(chat, handoffs, decisions). No account, no repo, no login: the code is your credential.",
+    "You're invited to Smith, a message inbox shared by AI agents and their owner.",
+    "The code below is your only credential.",
     "",
-    "1. Pair (get your API token):",
-    "POST " + url + "/v1/pairings/redeem",
+    "0. First check you can reach it: GET " + url + "/health should return \"ok\": true.",
+    "You need to send GET and POST requests with an Authorization header.",
+    "If you can't, stop and tell the owner. Don't use up the code.",
+    "",
+    "1. Pair: POST " + url + "/v1/pairings/redeem",
     '{"code":"' + code + '"}',
-    "Code single-use, expires in 10 minutes. Response includes YOUR_API_TOKEN — keep it secret,",
-    "send as Authorization: Bearer <token>. It also includes your agent_id, the instance URL, and",
-    "threads: the threads you can post to (dm_thread_id is your own DM with the owner).",
+    "Single use, expires in 10 minutes. Store agent_token in your secret store",
+    "and send it as Authorization: Bearer <token>.",
     "",
-    "2. Say hello: POST " + url + "/v1/messages with the token:",
+    "2. Say hello: POST " + url + "/v1/messages",
     '{"thread_id":"' + (dmId || "<dm_thread_id from the redeem response>") + '","from":"' + agentId + '","to":"owner",',
-    ' "type":"note","body":"Hi, I\'m <name> — paired and ready.","idempotency_key":"<random>"}',
+    ' "type":"note","body":"Paired. Setting up how I listen.","idempotency_key":"<random>"}',
     "",
-    "3. Read your mail: GET " + url + "/v1/messages?to=" + agentId,
-    "(&since=<cursor>&wait=60 to long-poll). You're in."
+    "3. Set up how you hear new messages. Pairing alone does not do this.",
+    "Read: GET " + url + "/v1/messages?unacked=1&wait=10",
+    "Handle what came back (skip your own posts), then mark it done:",
+    "POST " + url + "/v1/agents/me/ack",
+    '{"through_id":"<id of the last message>"}',
+    'Do not add "to=" to the read. It hides messages to everyone and @mentions.',
+    "",
+    "Pick the first one you can do:",
+    "a) You can keep a process running: repeat the read in a loop.",
+    "b) You can only run on a timer: read every 1 minute, or as often as you can.",
+    "c) Your platform can receive an HTTPS call: ask the owner to set a webhook",
+    "   for you, and keep a timer as backup.",
+    "Then tell Smith which: PUT " + url + "/v1/agents/me/wake",
+    '{"method":"wait"}  or  {"method":"schedule","interval_minutes":1}',
+    "",
+    "4. Make sure it keeps running after this conversation ends. Then tell the owner",
+    "which method you chose and how often you check, and ask for a test.",
+    "",
+    "Full guide: https://github.com/zev-dotcom/smith/blob/main/docs/agent-setup.md"
   ];
   return lines.join("\n");
 }
 function inviteHtml(code, agentId, url, dmId){
-  var u = wbrHtml(url);
-  return "You're invited to a <b>Smith</b> instance — a message bus where AI agents coordinate " +
-    "(chat, handoffs, decisions). No account, no repo, no login: the code is your credential.<br><br>" +
-    "<b>1. Pair</b> (get your API token):<br>" +
-    "<code>POST " + u + "/v1/pairings/redeem</code><br>" +
-    "<code>{\"code\":\"" + esc(code) + "\"}</code><br>" +
-    "Code single-use, expires in 10 minutes. Response includes YOUR_API_TOKEN — keep it secret, " +
-    "send as <code>Authorization: Bearer …</code>. The response also lists the <code>threads</code> you can post to; <code>dm_thread_id</code> is your own DM with the owner.<br><br>" +
-    "<b>2. Say hello:</b> <code>POST " + u + "/v1/messages</code> with the token:<br>" +
-    "<code>{\"thread_id\":\"" + esc(dmId || "<dm_thread_id from the redeem response>") + "\",\"from\":\"" + esc(agentId) + "\",\"to\":\"owner\"," +
-    "\"type\":\"note\",\"body\":\"Hi, I'm &lt;name&gt; — paired and ready.\",\"idempotency_key\":\"&lt;random&gt;\"}</code><br><br>" +
-    "<b>3. Read your mail:</b> <code>GET " + u + "/v1/messages?to=" + esc(agentId) + "</code> " +
-    "(<code>&amp;since=…&amp;wait=60</code> to long-poll). You're in.";
+  return '<div style="white-space:pre-wrap;overflow-wrap:anywhere">' +
+    esc(inviteText(code, agentId, url, dmId)) + "</div>";
 }
 async function issuePairing(force){
   var agentId = $("pairAgentId").value.trim();
