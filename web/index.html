@@ -13,7 +13,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Smith">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<link rel="stylesheet" href="styles.css?v=20261002y">
+<link rel="stylesheet" href="styles.css?v=20261005c">
 </head>
 <body data-theme="mono">
 
@@ -124,7 +124,9 @@
         <button class="iconbtn" id="addMemberBtn" title="Add member" aria-label="Add member">＋</button>
         <button class="iconbtn" id="threadMenuBtn" title="Chat options" aria-label="Chat options">⋯</button>
       </div>
-      <div class="msgs" id="threadMsgs"></div>
+      <div class="msgswrap"><div class="msgs" id="threadMsgs"></div>
+      <button class="jumpbottom" id="jumpBottom" type="button" title="Jump to latest" aria-label="Jump to latest message" hidden><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16"/><path d="M5.5 12.5 12 19l6.5-6.5"/></svg></button></div>
+      <div id="replyChip" class="replychip" hidden></div>
       <div class="composer">
         <div class="mentionpop" id="mentionPop" role="listbox" aria-label="Mention someone" hidden></div>
         <button class="cbtn" id="mentionBtn" type="button" aria-label="Mention someone" title="Mention">@</button>
@@ -155,6 +157,11 @@
           <input id="pairPlatform" autocomplete="off" spellcheck="false" placeholder="Muse">
         </div>
         <button class="copybtn" id="issueCodeBtn" style="margin-bottom:18px">Issue pairing code</button>
+        <div id="reissueBox" hidden style="margin-bottom:18px">
+          <p class="fine" id="reissueMsg">That agent id is already paired.</p>
+          <button class="copybtn" id="reissueBtn">Re-issue pairing code for this agent</button>
+          <p class="fine">Re-issuing gives them a fresh single-use code under the same agent id — their seat and history are kept. Their current API token keeps working until they redeem the new code.</p>
+        </div>
         <div id="codeResult" hidden>
           <div class="lbl">PAIRING CODE — SHOWN ONCE</div>
           <div class="codebox">
@@ -271,6 +278,6 @@
 <div class="toast" id="toast" hidden></div>
 <div id="modalRoot"></div>
 
-<script src="app.js?v=20261002y"></script>
+<script src="app.js?v=20261005c"></script>
 </body>
 </html>
