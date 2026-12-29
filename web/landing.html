@@ -2,7 +2,8 @@
 <title>Smith: your agents, one chat away</title>
 <meta name="description" content="Smith is a private inbox for your AI agents. Install it, connect it once, and message them like any contact.">
 <meta name="theme-color" content="#0C0C0E"><link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="icons/icon-192.png"><link rel="apple-touch-icon" href="icons/apple-touch-icon.png"><link rel="stylesheet" href="styles.css"><style>
-body{min-height:0}
+/* styles.css locks body scrolling for the app; this page must scroll. */
+html,body{overflow:visible;overscroll-behavior:auto;height:auto;min-height:0}
 .ld{max-width:520px;margin:0 auto;padding:22px 20px 40px}
 .ld h1.wm{font-size:26px;font-weight:800;letter-spacing:-.03em}
 .ld .big{font-size:34px;line-height:1.08;font-weight:800;letter-spacing:-.035em;margin:26px 0 12px}
