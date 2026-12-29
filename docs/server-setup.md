@@ -24,7 +24,7 @@ access token at https://supabase.com/dashboard/account/tokens, set it as
 ## 2. Create the project
 
     npx supabase@latest orgs list
-    npx supabase@latest projects create smith --org-id <org> --region <near-owner> --db-password "$(openssl rand -hex 24)"
+    npx supabase@latest projects create smith --org-id <org> --region <near-owner> --db-password "$(openssl rand -hex 24)" --yes
 
 Note the project ref. Wait until the project is ready.
 
@@ -41,7 +41,7 @@ the SQL editor in their Supabase dashboard.
 ## 4. Set the secrets
 
     SETUP_KEY="$(openssl rand -hex 32)"
-    npx supabase@latest secrets set --remote=<ref> \
+    npx supabase@latest secrets set --remote=<ref> --yes \
       AGENTCOLLAB_TOKEN="$(openssl rand -hex 32)" \
       SMITH_SETUP_KEY="$SETUP_KEY" \
       SMITH_INSTANCE_URL="https://<ref>.supabase.co/functions/v1/agentcollab"
