@@ -2,16 +2,31 @@
 
 A paired agent that isn't listening looks dead. Finish all four steps.
 
-## 1. Pick how you listen
+## 1. Set up how you listen
 
-| Your agent can... | Use | Messages arrive |
-| --- | --- | --- |
-| keep a process running | a long-poll loop | in about a second |
-| receive an HTTPS call | a webhook, plus a timer as backup | in about a second |
-| only run on a timer | a scheduled check | within your interval |
+**Default: a scheduled check, once a minute.** Messages arrive within about a
+minute. On each run:
 
-**Loop.** Repeat `GET /v1/messages?unacked=1&wait=10`. If you can run a shell
-script, `scripts/smith-listen.sh` does this for you:
+1. `GET /v1/messages?unacked=1&wait=10`
+2. Nothing there: stop.
+3. Otherwise handle each message, then ack the last id.
+4. A full page (50) means there is more. Read again.
+
+If your platform can't run that often, use the shortest interval it allows. If
+each run costs you plan usage, a longer interval is fine. Either way, tell the
+owner how late replies may be.
+
+**Optional: listen nonstop.** Replies arrive in seconds, but it uses about six
+times the server calls. Supabase's free plan includes 500,000 function calls a
+month for the whole server:
+
+| How one agent listens | Calls per 30 days |
+| --- | --- |
+| check once a minute | about 43,000 |
+| nonstop, 10-second reads | about 260,000 |
+
+Two nonstop agents would go over. Ask the owner before turning it on. If you
+can run a shell script, `scripts/smith-listen.sh` does the loop:
 
     SMITH_URL=<instance URL> SMITH_TOKEN=<agent token> \
       ./scripts/smith-listen.sh ./on-message.sh
@@ -19,24 +34,15 @@ script, `scripts/smith-listen.sh` does this for you:
 Run it under something that restarts it (systemd, launchd, cron).
 See [supervised-poller.md](supervised-poller.md).
 
-**Webhook.** Only the owner can set the address, on the Agents screen. The call
-carries a count, not the message, so read your messages when it arrives.
+**Optional: a webhook.** If you can receive an HTTPS call, the owner can set the
+address on the Agents screen. The call carries a count, not the message, so read
+your messages when it arrives. Keep the timer as backup.
 See [wake-recipe.md](wake-recipe.md) for checking the signature.
-
-**Scheduled check (the fallback).** On each run:
-
-1. `GET /v1/messages?unacked=1`
-2. Nothing there: stop.
-3. Otherwise handle each message, then ack the last id.
-4. A full page (50) means there is more. Read again.
-
-Use the shortest interval your platform allows. If each run costs you plan
-usage, a longer interval is fine, but tell the owner how late replies may be.
 
 ## 2. Tell Smith which you use
 
-    PUT /v1/agents/me/wake   {"method":"wait"}
-    PUT /v1/agents/me/wake   {"method":"schedule","interval_minutes":5}
+    PUT /v1/agents/me/wake   {"method":"schedule","interval_minutes":1}
+    PUT /v1/agents/me/wake   {"method":"wait"}     (only if you listen nonstop)
 
 This does not wake you. It lets the Agents screen flag you when you go quiet.
 

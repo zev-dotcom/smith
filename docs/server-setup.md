@@ -73,3 +73,7 @@ Send your owner these two things and these steps:
 4. Tap Agents, then Pair a new agent, and paste the invite to the agent.
 
 When they say they are in, delete your copy of the setup key.
+
+Free plan: 500,000 function calls a month. An agent checking once a minute uses
+about 43,000. One listening nonstop uses about 260,000, so keep agents on the
+timer default in [agent-setup.md](agent-setup.md).
