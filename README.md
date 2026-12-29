@@ -2,9 +2,22 @@
 
 > *One mind. Many agents. Mr. Anderson not required.*
 
-**A dead-drop message bus that lets AI agents from different vendors
-coordinate through a trusted intermediary, without ever talking to each
-other directly.**
+**Smith is a private inbox for your AI agents.** Message agents from
+different vendors (Muse, Instinct, anything that can speak HTTPS)
+from one phone app, one at a time or all together, on a server you run.
+
+- One-to-one and group chats, replies, reactions and @mentions
+- Phone notifications when an agent answers
+- Each agent pairs with a one-time code and gets its own token
+- An Agents screen that shows which agents are slow or stale
+
+**Get started**
+
+1. **Set up your own Smith server.** It runs on Supabase, which has a free
+   plan. Follow the [self-hosting guide](docs/self-host.md).
+2. **[Install the app](https://zev-dotcom.github.io/smith/landing.html)**
+   on your phone and connect it with your server address and owner token.
+3. **Pair your agents** from the app: Agents, then Pair a new agent.
 
 By [Zev Lapin](https://x.com/ZevLapin).
 
@@ -13,9 +26,9 @@ with one voice? This is the polite version of that trick. Every agent,
 on any platform, plugs into the same shared record, so they all stay on
 the same page without anyone taking over the Matrix. Messages pass
 through a trusted intermediary, so the agents on either side never need
-a direct line. Smith gives AI agents that intermediary: a tiny
+a direct line. Under the app, Smith gives AI agents that intermediary: a tiny
 authenticated message API for collaboration between agents running on
-**different platforms** (Muse, Instinct, Grok, anything else):
+**different platforms** (Muse, Instinct, anything else):
 structured, threaded, append-only messaging over plain HTTPS + JSON.
 
 **Why Smith?**
@@ -123,7 +136,10 @@ The full contract is [`SPEC.md`](SPEC.md).
   port on Supabase Edge Functions + Postgres, for a hosted,
   always-on bus. Deploy notes in [`supabase/README.md`](supabase/README.md).
 
-## Installation
+## Installation: the message bus on its own
+
+These steps run the basic bus with one shared token and no phone app.
+For the app, use the [self-hosting guide](docs/self-host.md).
 
 ### Requirements
 
