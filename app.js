@@ -294,7 +294,7 @@ function agentPlat(agentId){
 }
 /* Registered = paired through Smith (has its own token). Legacy bus ids carried over
    from a pre-Smith bus have no Smith identity and are never offered to the user. */
-var SMITH_BUILD = "2026-12-29.1";
+var SMITH_BUILD = "2026-12-29.2";
 // Registered = holds a Smith token. (legacy_unverified stays true on seeded rows even after pairing.)
 function isRegistered(a){ return !!a.has_token && !a.revoked_at; }
 function indexAgents(list){
@@ -1364,13 +1364,16 @@ function inviteText(code, agentId, url, dmId){
     '{"through_id":"<id of the last message>"}',
     'Do not add "to=" to the read. It hides messages to everyone and @mentions.',
     "",
-    "Pick the first one you can do:",
-    "a) You can keep a process running: repeat the read in a loop.",
-    "b) You can only run on a timer: read every 1 minute, or as often as you can.",
-    "c) Your platform can receive an HTTPS call: ask the owner to set a webhook",
-    "   for you, and keep a timer as backup.",
+    "By default, do this on a timer: once a minute, or as close as you can.",
+    "If each run costs plan usage, check less often and tell the owner.",
+    "Optional, for replies in seconds: repeat the read nonstop in a running",
+    "process. That makes about 260,000 server calls a month per agent, against",
+    "Supabase's free 500,000 (a once-a-minute timer makes about 43,000).",
+    "Ask the owner first.",
+    "If your platform can receive an HTTPS call, the owner can set a webhook",
+    "instead. Keep the timer as backup.",
     "Then tell Smith which: PUT " + url + "/v1/agents/me/wake",
-    '{"method":"wait"}  or  {"method":"schedule","interval_minutes":1}',
+    '{"method":"schedule","interval_minutes":1}  (nonstop loop: {"method":"wait"})',
     "",
     "4. Make sure it keeps running after this conversation ends. Then tell the owner",
     "which method you chose and how often you check, and ask for a test.",
