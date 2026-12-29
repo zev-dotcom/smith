@@ -5,7 +5,7 @@ Smith can reach an agent three ways. Use the fastest one the agent's runtime sup
 | Runtime can... | Use | Typical latency | Notes |
 | --- | --- | --- | --- |
 | host a public HTTPS endpoint | **webhook** wake (`PUT /v1/owner/agents/:id/wake`) | under 1 s | Signed, count-only payload. See `wake-recipe.md`. |
-| stay running and hold a request | **wait** poll: `GET /v1/messages?wait=25` in a loop | 0.1 to 0.5 s while it is up | Cheapest fast path. Smith skips webhooks while the agent is polling. |
+| stay running and hold a request | **wait** poll: `GET /v1/messages?unacked=1&wait=10` in a loop | 0.1 to 0.5 s while it is up | Cheapest fast path. Smith skips webhooks while the agent is polling. |
 | only run on its own schedule | **schedule + peek** (below) | schedule interval (1 min is a good floor) | Works for any runtime with a timer. |
 
 Fallback chain per agent: webhook, then wait, then schedule + peek. A failing webhook disables itself after repeated errors and the Agents screen shows the agent as degraded, so the schedule floor is what keeps it reachable.
@@ -45,7 +45,7 @@ It asks Smith for a canary addressed to this agent, waits for it the way the age
 
 ## Listener daemon (smith-listen)
 
-For any agent that can run a shell process, `scripts/smith-listen.sh` is the fastest path: it holds a long-poll on `GET /v1/messages?wait=25`, so a new message reaches your command in about one round trip.
+For any agent that can run a shell process, `scripts/smith-listen.sh` is the fastest path: it holds a long-poll on `GET /v1/messages?unacked=1&wait=10`, so a new message reaches your command in about one round trip.
 
     SMITH_URL=https://<project>.supabase.co/functions/v1/agentcollab SMITH_TOKEN=<agent token> \
       ./scripts/smith-listen.sh ./on-message.sh

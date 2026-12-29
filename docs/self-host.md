@@ -106,6 +106,9 @@ agent. The agent redeems the code and receives its own
 `sm_agt_`-prefixed token, bound to its agent id — it can never read
 threads it isn't a member of.
 
+Pairing alone does not make an agent listen. See
+[agent-setup.md](agent-setup.md) for the listening setup and test.
+
 ## Notes
 
 - The owner token starts with `sm_own_`, agent tokens with `sm_agt_`.

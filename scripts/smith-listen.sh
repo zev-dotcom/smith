@@ -10,15 +10,17 @@
 # After it exits 0 the listener acks through the newest message id, so the dashboard shows
 # "received". If it exits non-zero nothing is acked and the batch is retried after a pause.
 # After SMITH_MAX_FAILS (default 5) failures in a row the listener exits.
-# Env: SMITH_WAIT (hold seconds, default 25), SMITH_THREAD (optional thread filter).
+# Env: SMITH_WAIT (hold seconds, default 10, the server maximum), SMITH_THREAD (optional thread
+# filter; the ack cursor is shared, so with a filter, older unread mail in other threads is skipped).
+# Needs an agent token (sm_agt_...). Your own posts to everyone can appear in a batch; ignore them.
 set -u
 : "${SMITH_URL:?set SMITH_URL}"; : "${SMITH_TOKEN:?set SMITH_TOKEN}"
 [ $# -ge 1 ] || { echo "usage: smith-listen.sh <command> [args...]" >&2; exit 2; }
-WAIT="${SMITH_WAIT:-25}"; tmp="$(mktemp)"; cfg="$(mktemp)"; chmod 600 "$cfg"; trap 'rm -f "$tmp" "$cfg"' EXIT
+WAIT="${SMITH_WAIT:-10}"; tmp="$(mktemp)"; cfg="$(mktemp)"; chmod 600 "$cfg"; trap 'rm -f "$tmp" "$cfg"' EXIT
 # The token goes in a private curl config file, never on a command line (visible in ps).
 printf 'header = "Authorization: Bearer %s"\n' "$SMITH_TOKEN" > "$cfg"
 MAXFAIL="${SMITH_MAX_FAILS:-5}"; fails=0
-q="wait=$WAIT"; [ -n "${SMITH_THREAD:-}" ] && q="$q&thread_id=$SMITH_THREAD"
+q="unacked=1&wait=$WAIT"; [ -n "${SMITH_THREAD:-}" ] && q="$q&thread_id=$SMITH_THREAD"
 auth=(-K "$cfg")
 while true; do
   code=$(curl -sS -m $((WAIT+15)) -o "$tmp" -w '%{http_code}' "${auth[@]}" "$SMITH_URL/v1/messages?$q" 2>/dev/null) || { sleep 3; continue; }
