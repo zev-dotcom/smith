@@ -294,7 +294,7 @@ function agentPlat(agentId){
 }
 /* Registered = paired through Smith (has its own token). Legacy bus ids carried over
    from a pre-Smith bus have no Smith identity and are never offered to the user. */
-var SMITH_BUILD = "2026-12-29.4";
+var SMITH_BUILD = "2026-12-30.1";
 // Registered = holds a Smith token. (legacy_unverified stays true on seeded rows even after pairing.)
 function isRegistered(a){ return !!a.has_token && !a.revoked_at; }
 function indexAgents(list){
@@ -320,6 +320,26 @@ async function loadThreads(){
   indexAgents(state.agents);
   renderThreadList();
   syncAppBadge();
+}
+function isTransientLoadError(e){
+  if (!e) return false;
+  if (e.timeout) return true;
+  if (typeof e.status === "number") return e.status >= 500;
+  return true; // network/fetch failure (no HTTP status)
+}
+async function loadThreadsWithRetry(delays){
+  var waitMs = delays || [500, 1500];
+  var lastErr;
+  for (var attempt = 0; attempt <= waitMs.length; attempt++){
+    try {
+      return await loadThreads();
+    } catch(e){
+      lastErr = e;
+      if (attempt >= waitMs.length || !isTransientLoadError(e)) throw e;
+      await new Promise(function(r){ setTimeout(r, waitMs[attempt]); });
+    }
+  }
+  throw lastErr;
 }
 function threadSnippet(t){
   if (t.working && t.working.length){
@@ -2442,9 +2462,11 @@ function boot(){
   renderInstall();
   showScreen("home");
   onbAfterConnect();
-  loadThreads().then(function(){ renderWelcome(); return openFromHash(); }).catch(function(e){ toast(e.message); });
+  loadThreadsWithRetry()
+    .then(function(){ renderWelcome(); return openFromHash(); })
+    .catch(function(e){ toast(e.message); })
+    .finally(function(){ ensureAgents().catch(function(){}); });
   startListPoll();
-  ensureAgents().catch(function(){});
 }
 
 $("setupGo").addEventListener("click", setupConnect);
