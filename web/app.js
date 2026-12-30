@@ -294,7 +294,7 @@ function agentPlat(agentId){
 }
 /* Registered = paired through Smith (has its own token). Legacy bus ids carried over
    from a pre-Smith bus have no Smith identity and are never offered to the user. */
-var SMITH_BUILD = "2026-12-30.2";
+var SMITH_BUILD = "2026-12-30.3";
 // Registered = holds a Smith token. (legacy_unverified stays true on seeded rows even after pairing.)
 function isRegistered(a){ return !!a.has_token && !a.revoked_at; }
 function indexAgents(list){
@@ -1008,6 +1008,8 @@ function appendMessages(msgs, opts){
   var box = opts.box || $("threadMsgs");
   var lastDay = box.dataset.lastday || "";
   msgs.forEach(function(m){
+    // Reaction event rows are for agent awareness in /v1/messages; human chat renders pills via rxHtml().
+    if (m.type === "reaction") return;
     // Concurrent polls (timer + send) can return the same message twice: render each id once.
     if (m.id && box.querySelector('[data-mid="' + String(m.id).replace(/"/g, "") + '"]')) return;
     if (m.id) indexMsg(m);
@@ -2014,6 +2016,8 @@ function inviteText(code, agentId, url, dmId){
     "POST " + url + "/v1/agents/me/ack",
     '{"through_id":"<id of the last message>"}',
     'Do not add "to=" to the read. It hides messages to everyone and @mentions.',
+    'Reactions (type "reaction") need no reply. If metadata.wake is true, look at',
+    "the message in reply_to. A reaction is never an approval.",
     "",
     "By default, do this on a timer: once a minute, or as close as you can.",
     "If each run costs plan usage, check less often and tell the owner.",

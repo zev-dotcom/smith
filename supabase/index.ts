@@ -722,8 +722,9 @@ async function getMessagesInner(req, arrivedAt, auth) {
   const holdMs = Math.min(wait, MAX_HOLD_SECONDS) * 1000;
   const deadline = arrivedAt + holdMs - Math.min(HOLD_MARGIN_MS, holdMs * 0.2);
   const holdStarted = Date.now();
+  const hasWakeable = (rs) => rs.some((r) => !(r.type === "reaction" && r.metadata?.wake !== true));
   let rows = await queryOnce();
-  while(rows.length === 0 && Date.now() < deadline){
+  while((rows.length === 0 || (wait > 0 && !hasWakeable(rows))) && Date.now() < deadline){
     await new Promise((r)=>setTimeout(r, Math.max(0, Math.min(1000, deadline - Date.now()))));
     rows = await queryOnce();
   }
@@ -1275,7 +1276,7 @@ async function listThreadsSmith(auth) {
         : sql`count(*) filter (where (m.to_agent = ${aid} or m.to_agent = '*')
         and not exists (select 1 from ${T("receipts")} r where r.message_id = m.id and r.agent = ${aid}))::int`} as unread
     from ${S("smith_threads")} t
-    left join ${T("messages")} m on m.thread_id = t.thread_id
+    left join ${T("messages")} m on m.thread_id = t.thread_id and m.type <> 'reaction'
     left join ${S("smith_owner_reads")} orr on orr.thread_id = t.thread_id
     ${scope}
     group by t.thread_id, t.name, orr.last_read_at
@@ -1402,9 +1403,51 @@ function oneGrapheme(e) {
   if (typeof e !== "string" || !e || e.length > 32) return false;
   try { return [...new Intl.Segmenter("en", { granularity: "grapheme" }).segment(e)].length === 1 && /\p{Extended_Pictographic}|\p{Regional_Indicator}|[#*0-9]\uFE0F?\u20E3/u.test(e); } catch { return false; }
 }
+const REACTION_WAKE_EMOJIS = new Set(["❓", "👎", "🛑", "👀"]);
+const REACTION_DEDUPE_SECONDS = 60;
+const REACTION_WAKE_COOLDOWN_SECONDS = 30;
+
+function normalizeReactionEmoji(e) {
+  return String(e || "").replace(/\uFE0F/g, "");
+}
+function isReactionWakeEmoji(e) {
+  const raw = String(e || "");
+  if (REACTION_WAKE_EMOJIS.has(raw)) return true;
+  const norm = normalizeReactionEmoji(raw);
+  for (const w of REACTION_WAKE_EMOJIS) {
+    if (normalizeReactionEmoji(w) === norm) return true;
+  }
+  return false;
+}
+// Pure decision helper for Slice 4 reaction messages (Final Spec v1.1):
+// - Owner reacting to an agent's message addresses only that agent (target-author only).
+// - Approval requests (type === "decision" or metadata.approval_request === true) always wake on
+//   owner reaction, but approvalNonBinding=true ensures a reaction NEVER counts as approval itself.
+// - Agent-to-agent and self reactions are always passive/silent (never wake, never push).
+function classifyReactionMessage(actor, emoji, target) {
+  const targetFrom = target?.from_agent ?? target?.from ?? "";
+  const isOwner = actor === OWNER_ID;
+  const targetIsAgent = !!targetFrom && targetFrom !== OWNER_ID && targetFrom !== actor;
+  const isApprovalReq = target?.type === "decision" || target?.metadata?.approval_request === true;
+  if (isOwner && targetIsAgent) {
+    const wake = isApprovalReq || isReactionWakeEmoji(emoji);
+    return {
+      to: targetFrom,
+      wake,
+      silent: !wake,
+      approvalNonBinding: isApprovalReq,
+    };
+  }
+  return {
+    to: targetFrom || actor,
+    wake: false,
+    silent: true,
+    approvalNonBinding: false,
+  };
+}
 async function reactionAccess(auth, mid) {
   if (auth.kind === "legacy") return { err: jres(403, { error: "legacy credentials not accepted on managed threads" }) };
-  const m = await timedQuery(sql`select thread_id from ${T("messages")} where id = ${mid}`, "reaction_msg");
+  const m = await timedQuery(sql`select thread_id, from_agent, type, metadata from ${T("messages")} where id = ${mid}`, "reaction_msg");
   if (!m.length) return { err: jres(404, { error: "message not found" }) };
   if (auth.kind === "agent") {
     // Only messages sent since the agent joined; anything else looks like it does not exist.
@@ -1416,7 +1459,57 @@ async function reactionAccess(auth, mid) {
     const denied = await threadAccess(auth, m[0].thread_id);
     if (denied) return { err: denied };
   }
-  return { threadId: m[0].thread_id, actor: auth.kind === "owner" ? OWNER_ID : auth.agentId };
+  return {
+    threadId: m[0].thread_id,
+    actor: auth.kind === "owner" ? OWNER_ID : auth.agentId,
+    target: m[0],
+  };
+}
+async function emitReactionMessage(a, mid, emoji) {
+  // 60s toggle dedupe: skip emitting if the same (actor, message_id, emoji) already emitted recently.
+  const dup = await timedQuery(sql`
+    select 1 from ${T("messages")}
+    where thread_id = ${a.threadId} and type = 'reaction' and from_agent = ${a.actor}
+      and reply_to = ${mid} and metadata->'reaction'->>'emoji' = ${emoji}
+      and created_at > now() - make_interval(secs => ${REACTION_DEDUPE_SECONDS})
+    limit 1`, "reaction_msg_dedupe");
+  if (dup.length) return { emitted: false, woke: false };
+
+  const plan = classifyReactionMessage(a.actor, emoji, a.target);
+  const msgId = "msg_" + ulid();
+  const body = plan.approvalNonBinding
+    ? "Reacted " + emoji + " (reaction only — not an approval)"
+    : "Reacted " + emoji;
+  const meta = {
+    reaction: {
+      emoji,
+      message_id: mid,
+      action: "add",
+      target_from: a.target.from_agent,
+    },
+    wake: plan.wake,
+    silent: plan.silent,
+    ...(plan.approvalNonBinding ? { approval_non_binding: true } : {}),
+  };
+  await timedQuery(sql`
+    insert into ${T("messages")} (id, thread_id, from_agent, to_agent, type, body, reply_to, metadata)
+    values (${msgId}, ${a.threadId}, ${a.actor}, ${plan.to}, 'reaction', ${body}, ${mid}, ${sql.json(meta)})`, "reaction_msg_insert");
+
+  let woke = false;
+  if (plan.wake && plan.to && plan.to !== "*" && plan.to !== OWNER_ID) {
+    const cool = await timedQuery(sql`
+      select 1 from ${S("smith_audit")}
+      where action = 'reaction_wake' and detail->>'agent_id' = ${plan.to} and detail->>'thread_id' = ${a.threadId}
+        and at > now() - make_interval(secs => ${REACTION_WAKE_COOLDOWN_SECONDS})
+      limit 1`, "reaction_wake_cool");
+    if (!cool.length) {
+      await audit(a.actor, "reaction_wake", { agent_id: plan.to, thread_id: a.threadId, message_id: mid, emoji, approval_non_binding: plan.approvalNonBinding });
+      woke = true;
+      const p = wakeFlow(plan.to, a.threadId, false).catch((e)=>console.error("wake failed", e));
+      try { globalThis.EdgeRuntime?.waitUntil?.(p); } catch { /* local runs just let it float */ }
+    }
+  }
+  return { emitted: true, msgId, plan, woke };
 }
 async function reactionsRoute(req, auth, mid, emojiParam) {
   const a = await reactionAccess(auth, mid);
@@ -1435,7 +1528,11 @@ async function reactionsRoute(req, auth, mid, emojiParam) {
     const cnt = await timedQuery(sql`select count(distinct emoji)::int as n, bool_or(emoji = ${emoji}) as has from ${S("smith_reactions")} where message_id = ${mid}`, "reaction_count");
     if (cnt[0].n >= 20 && !cnt[0].has) return jres(422, { error: "too many distinct reactions on this message" });
     await audit(a.actor, "reaction_add", { message_id: mid, thread_id: a.threadId, emoji });
-    await timedQuery(sql`insert into ${S("smith_reactions")} (message_id, actor, emoji) values (${mid}, ${a.actor}, ${emoji}) on conflict do nothing`, "reaction_add");
+    const ins = await timedQuery(sql`insert into ${S("smith_reactions")} (message_id, actor, emoji) values (${mid}, ${a.actor}, ${emoji}) on conflict do nothing returning message_id`, "reaction_add");
+    if (ins.length) {
+      // Best-effort: if DB migration for type='reaction' hasn't run yet, keep PUT /reactions working.
+      try { await emitReactionMessage(a, mid, emoji); } catch (e) { console.error("emitReactionMessage failed", String(e)); }
+    }
   } else {
     await audit(a.actor, "reaction_remove", { message_id: mid, thread_id: a.threadId, emoji });
     await timedQuery(sql`delete from ${S("smith_reactions")} where message_id = ${mid} and actor = ${a.actor} and emoji = ${emoji}`, "reaction_del");
@@ -2804,6 +2901,7 @@ async function wakeUnread(agentId) {
     join ${S("smith_thread_members")} tm on tm.thread_id = m.thread_id and tm.agent_id = ${agentId} and tm.legacy_unverified = false and m.created_at >= tm.added_at
     join ${S("smith_wake_hooks")} h on h.agent_id = ${agentId}
     where (m.to_agent = ${agentId} or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', ${agentId})) and m.from_agent <> ${agentId}
+      and not (m.type = 'reaction' and coalesce(m.metadata->'wake', 'false'::jsonb) <> 'true'::jsonb)
       and m.created_at > coalesce(h.last_poll_at, h.updated_at)`, "wake_unread");
   return r[0].n;
 }
@@ -2977,12 +3075,12 @@ async function ownerUnreadTotals(threadId) {
   const r = await timedQuery(sql`
     select
       (select count(*)::int from ${T("messages")} m left join ${S("smith_owner_reads")} orr on orr.thread_id = m.thread_id
-        where m.thread_id = ${threadId} and m.from_agent <> ${OWNER_ID} and m.created_at > coalesce(orr.last_read_at, 'epoch'::timestamptz)) as thread_unread,
+        where m.thread_id = ${threadId} and m.from_agent <> ${OWNER_ID} and m.type <> 'reaction' and m.created_at > coalesce(orr.last_read_at, 'epoch'::timestamptz)) as thread_unread,
       (select count(*)::int from ${T("messages")} m join ${S("smith_threads")} t on t.thread_id = m.thread_id
         left join ${S("smith_owner_reads")} orr on orr.thread_id = m.thread_id
-        where m.from_agent <> ${OWNER_ID} and m.thread_id not like ${WAKECHECK_LIKE} and m.created_at > coalesce(orr.last_read_at, 'epoch'::timestamptz)) as total_unread,
+        where m.from_agent <> ${OWNER_ID} and m.type <> 'reaction' and m.thread_id not like ${WAKECHECK_LIKE} and m.created_at > coalesce(orr.last_read_at, 'epoch'::timestamptz)) as total_unread,
       (select count(*)::int from ${T("messages")} m left join ${S("smith_owner_reads")} orr on orr.thread_id = m.thread_id
-        where m.thread_id = ${threadId} and m.from_agent <> ${OWNER_ID} and jsonb_exists(m.metadata->'mentions', ${OWNER_ID}) and m.created_at > coalesce(orr.last_read_at, 'epoch'::timestamptz)) as mention_unread,
+        where m.thread_id = ${threadId} and m.from_agent <> ${OWNER_ID} and m.type <> 'reaction' and jsonb_exists(m.metadata->'mentions', ${OWNER_ID}) and m.created_at > coalesce(orr.last_read_at, 'epoch'::timestamptz)) as mention_unread,
       (select name from ${S("smith_threads")} where thread_id = ${threadId}) as name`, "push_unread");
   return r[0];
 }
@@ -3141,11 +3239,17 @@ async function agentUnreadState(agentId) {
       where a.agent_id = ${agentId})
     select
       (select count(*)::int from ${T("messages")} m join ${S("smith_thread_members")} tm on tm.thread_id = m.thread_id and tm.agent_id = ${agentId} and tm.legacy_unverified = false and m.created_at >= tm.added_at, base
-        where (m.to_agent = ${agentId} or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', ${agentId})) and m.from_agent <> ${agentId} and m.created_at > base.since) as unread,
+        where (m.to_agent = ${agentId} or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', ${agentId})) and m.from_agent <> ${agentId}
+          and not (m.type = 'reaction' and coalesce(m.metadata->'wake', 'false'::jsonb) <> 'true'::jsonb)
+          and m.created_at > base.since) as unread,
       (select extract(epoch from now() - min(m.created_at))::int from ${T("messages")} m join ${S("smith_thread_members")} tm on tm.thread_id = m.thread_id and tm.agent_id = ${agentId} and tm.legacy_unverified = false and m.created_at >= tm.added_at, base
-        where (m.to_agent = ${agentId} or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', ${agentId})) and m.from_agent <> ${agentId} and m.created_at > base.since) as oldest_age_s,
+        where (m.to_agent = ${agentId} or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', ${agentId})) and m.from_agent <> ${agentId}
+          and not (m.type = 'reaction' and coalesce(m.metadata->'wake', 'false'::jsonb) <> 'true'::jsonb)
+          and m.created_at > base.since) as oldest_age_s,
       (select m.id from ${T("messages")} m join ${S("smith_thread_members")} tm on tm.thread_id = m.thread_id and tm.agent_id = ${agentId} and tm.legacy_unverified = false and m.created_at >= tm.added_at
-        where (m.to_agent = ${agentId} or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', ${agentId})) and m.from_agent <> ${agentId} order by m.created_at desc, m.id desc limit 1) as newest_id`, "agent_unread_state");
+        where (m.to_agent = ${agentId} or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', ${agentId})) and m.from_agent <> ${agentId}
+          and not (m.type = 'reaction' and coalesce(m.metadata->'wake', 'false'::jsonb) <> 'true'::jsonb)
+        order by m.created_at desc, m.id desc limit 1) as newest_id`, "agent_unread_state");
   return r[0];
 }
 async function unreadStatesFor(ids) {
@@ -3157,6 +3261,7 @@ async function unreadStatesFor(ids) {
     left join ${S("smith_thread_members")} tm on tm.agent_id = a.agent_id and tm.legacy_unverified = false
     left join ${T("messages")} m on m.thread_id = tm.thread_id and m.created_at >= tm.added_at and m.from_agent <> a.agent_id
       and (m.to_agent = a.agent_id or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', a.agent_id))
+      and not (m.type = 'reaction' and coalesce(m.metadata->'wake', 'false'::jsonb) <> 'true'::jsonb)
       and m.created_at > coalesce(c.acked_at, h.last_poll_at, a.created_at)
     where a.agent_id = any(${ids}) group by a.agent_id`, "unread_states");
   return new Map(rows.map((r)=>[r.agent_id, r]));
@@ -3175,6 +3280,7 @@ async function peekMessages(auth) {
       select m.thread_id, count(*)::int as unread, min(m.created_at) as oldest
       from ${T("messages")} m join ${S("smith_thread_members")} tm on tm.thread_id = m.thread_id and tm.agent_id = ${auth.agentId} and tm.legacy_unverified = false and m.created_at >= tm.added_at
       where (m.to_agent = ${auth.agentId} or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', ${auth.agentId})) and m.from_agent <> ${auth.agentId}
+        and not (m.type = 'reaction' and coalesce(m.metadata->'wake', 'false'::jsonb) <> 'true'::jsonb)
         and m.created_at > coalesce((select coalesce(c.acked_at, h.last_poll_at, a.created_at) from ${S("smith_agents")} a left join ${S("smith_agent_cursor")} c on c.agent_id = a.agent_id left join ${S("smith_wake_hooks")} h on h.agent_id = a.agent_id where a.agent_id = ${auth.agentId}), 'epoch'::timestamptz)
         and m.thread_id not like 'th_wakecheck_%'
       group by m.thread_id order by min(m.created_at) asc limit 50`, "peek_threads");

@@ -301,3 +301,20 @@ do $$ begin if exists (select 1 from pg_roles where rolname='anon') then revoke 
 
 -- Reactions an agent has already been shown by peek (additive).
 alter table smith_agent_cursor add column if not exists last_rx_seen_at timestamptz;
+
+-- Reaction message type (additive): extend messages_type_check with 'reaction'.
+do $rx$
+declare def text; lits text[]; newdef text;
+begin
+  if to_regclass('cutout.messages') is null then return; end if;
+  select pg_get_constraintdef(oid) into def from pg_constraint where conname = 'messages_type_check' and conrelid = to_regclass('cutout.messages');
+  if def is null then raise exception 'messages_type_check not found'; end if;
+  select array_agg(m[1]) into lits from regexp_matches(def, '''([^'']+)''', 'g') as m;
+  if lits is null or not (lits @> array['note','question','decision','task','link','receipt-info']) then
+    raise exception 'messages_type_check has an unexpected shape: %', def;
+  end if;
+  if 'reaction' = any(lits) then return; end if;
+  newdef := 'check (type in (' || (select string_agg(quote_literal(x), ',') from unnest(array_append(lits, 'reaction')) as x) || '))';
+  alter table cutout.messages drop constraint messages_type_check;
+  execute 'alter table cutout.messages add constraint messages_type_check ' || newdef;
+end $rx$;

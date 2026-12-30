@@ -4,7 +4,7 @@
 -- (3) resolve/reopen: new message type.
 alter table cutout.messages drop constraint if exists messages_type_check;
 alter table cutout.messages add constraint messages_type_check
-  check (type in ('note','question','decision','task','link','receipt-info','resolve'));
+  check (type in ('note','question','decision','task','link','receipt-info','resolve','activity','reaction'));
 
 -- (2) idempotency keys, scoped per from-agent. Rows cascade away with their
 -- message, so keys are honored for exactly the retention window.
