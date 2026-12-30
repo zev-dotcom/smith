@@ -141,6 +141,22 @@ const startupAttachmentDDL = (async ()=>{
         bytes         bytea not null,
         created_at    timestamptz not null default now()
       )`, "attachment_ddl_table", 5000);
+    // Only the server may touch this table. Without RLS, a project that grants new public
+    // tables to anon would let the public key read and delete every file. The server
+    // connects as the table owner, so RLS with no policies does not affect it. Checked
+    // first so a warm, locked table is not ALTERed on every cold start.
+    const t = `${TABLES_SCHEMA}.smith_attachments`; // TABLES_SCHEMA is a validated identifier
+    await timedQuery(sql.unsafe(`do $lock$ begin
+      if not (select relrowsecurity from pg_class where oid = '${t}'::regclass) then
+        alter table ${t} enable row level security;
+      end if;
+      if exists (select 1 from pg_roles where rolname = 'anon') then
+        revoke all on ${t} from anon;
+      end if;
+      if exists (select 1 from pg_roles where rolname = 'authenticated') then
+        revoke all on ${t} from authenticated;
+      end if;
+    end $lock$`), "attachment_ddl_lock", 5000);
     await timedQuery(sql`create index if not exists smith_attachments_thread_idx on ${S("smith_attachments")} (thread_id)`, "attachment_ddl_idx1", 5000);
     await timedQuery(sql`create index if not exists smith_attachments_created_idx on ${S("smith_attachments")} (created_at)`, "attachment_ddl_idx2", 5000);
   } catch (e) {
@@ -444,7 +460,7 @@ async function postMessage(req, auth) {
     // Server-hosted refs: resolve attachment_ids against the thread being
     // posted to, stamping the canonical url/mime/size/sha256. External URLs
     // pass through unchanged (existing behavior).
-    const resolved = await resolveAttachmentRefs(req, metadata.attachments, body.thread_id);
+    const resolved = await resolveAttachmentRefs(req, metadata.attachments, body.thread_id, auth);
     if (resolved.error) return jres(resolved.status ?? 422, {
       error: resolved.error
     });
@@ -1384,8 +1400,16 @@ async function reactionAccess(auth, mid) {
   if (auth.kind === "legacy") return { err: jres(403, { error: "legacy credentials not accepted on managed threads" }) };
   const m = await timedQuery(sql`select thread_id from ${T("messages")} where id = ${mid}`, "reaction_msg");
   if (!m.length) return { err: jres(404, { error: "message not found" }) };
-  const denied = await threadAccess(auth, m[0].thread_id);
-  if (denied) return { err: denied };
+  if (auth.kind === "agent") {
+    // Only messages sent since the agent joined; anything else looks like it does not exist.
+    const ok = await timedQuery(sql`select 1 from ${T("messages")} msg
+      join ${S("smith_thread_members")} tm on tm.thread_id = msg.thread_id and tm.agent_id = ${auth.agentId}
+      where msg.id = ${mid} and tm.legacy_unverified = false and msg.created_at >= tm.added_at`, "reaction_scope");
+    if (!ok.length) return { err: jres(404, { error: "message not found" }) };
+  } else {
+    const denied = await threadAccess(auth, m[0].thread_id);
+    if (denied) return { err: denied };
+  }
   return { threadId: m[0].thread_id, actor: auth.kind === "owner" ? OWNER_ID : auth.agentId };
 }
 async function reactionsRoute(req, auth, mid, emojiParam) {
@@ -1613,12 +1637,30 @@ async function attachmentIsReferenced(attId: string): Promise<boolean> {
     limit 1`, "attachment_ref_check");
   return rows.length > 0;
 }
+// History rule for files, same as for messages: an agent gets files uploaded since it
+// joined, its own uploads, and files a message has shared since it joined.
+async function agentCanSeeAttachment(agentId: string, a: any) {
+  const r = await timedQuery(sql`
+    select 1 from ${S("smith_thread_members")} tm
+    where tm.thread_id = ${a.thread_id} and tm.agent_id = ${agentId} and tm.legacy_unverified = false
+      and (${a.uploaded_by} = ${agentId}
+        or exists (select 1 from ${S("smith_attachments")} f where f.attachment_id = ${a.attachment_id} and f.created_at >= tm.added_at)
+        or exists (select 1 from ${T("messages")} m where m.thread_id = tm.thread_id and m.created_at >= tm.added_at
+          and m.metadata->'attachments' @> ${sql.json([{ attachment_id: a.attachment_id }])}))`, "attachment_scope");
+  return r.length > 0;
+}
 async function attachmentRoute(req: Request, auth: any, attId: string) {
-  const rows = await timedQuery(sql`select attachment_id, thread_id, uploaded_by, name, mime, size_bytes, sha256, bytes from ${S("smith_attachments")} where attachment_id = ${attId}`, "attachment_get");
+  // Metadata first: the bytes are loaded only after the caller is allowed to read them.
+  const rows = await timedQuery(sql`select attachment_id, thread_id, uploaded_by, name, mime, size_bytes, sha256 from ${S("smith_attachments")} where attachment_id = ${attId}`, "attachment_get");
   if (!rows.length) return jres(404, { error: "attachment not found" });
   const a = rows[0];
-  const denied = await threadAccess(auth, a.thread_id);
-  if (denied) return denied;
+  if (auth.kind === "agent") {
+    // Same answer for "no such file" and "not yours".
+    if (!await agentCanSeeAttachment(auth.agentId, a)) return jres(404, { error: "attachment not found" });
+  } else {
+    const denied = await threadAccess(auth, a.thread_id);
+    if (denied) return denied;
+  }
   if (req.method === "DELETE") {
     const actor = auth.kind === "owner" ? OWNER_ID : auth.agentId;
     if (auth.kind !== "owner" && a.uploaded_by !== auth.agentId) {
@@ -1633,7 +1675,9 @@ async function attachmentRoute(req: Request, auth: any, attId: string) {
   // GET: raw bytes. Auth-gated (thread membership checked above); the client
   // fetches with its token and creates an object URL for preview.
   const safeName = String(a.name).replace(/["\r\n]/g, "");
-  return new Response(a.bytes, {
+  const data = await timedQuery(sql`select bytes from ${S("smith_attachments")} where attachment_id = ${attId}`, "attachment_bytes");
+  if (!data.length) return jres(404, { error: "attachment not found" });
+  return new Response(data[0].bytes, {
     status: 200,
     headers: {
       "content-type": a.mime,
@@ -1649,12 +1693,16 @@ async function attachmentRoute(req: Request, auth: any, attId: string) {
 // each attachment_id must exist AND be bound to the thread the message is
 // posted in (no cross-thread reference smuggling). The canonical
 // url/mime/size/sha256 are stamped server-side.
-async function resolveAttachmentRefs(req: Request, list: any[], threadId: string) {
+async function resolveAttachmentRefs(req: Request, list: any[], threadId: string, auth: any) {
   const ids = list.filter((x: any)=> typeof x.attachment_id === "string").map((x: any)=> x.attachment_id);
   const byId = new Map();
   if (ids.length) {
-    const rows = await timedQuery(sql`select attachment_id, thread_id, name, mime, size_bytes, sha256 from ${S("smith_attachments")} where attachment_id = any(${ids})`, "attachment_resolve");
-    for (const r of rows) byId.set(r.attachment_id, r);
+    const rows = await timedQuery(sql`select attachment_id, thread_id, uploaded_by, name, mime, size_bytes, sha256 from ${S("smith_attachments")} where attachment_id = any(${ids})`, "attachment_resolve");
+    for (const r of rows) {
+      // Otherwise a late joiner could share an old file id into the thread and then read it.
+      if (auth.kind === "agent" && !await agentCanSeeAttachment(auth.agentId, r)) continue;
+      byId.set(r.attachment_id, r);
+    }
   }
   const out = [];
   for (const x of list) {
@@ -2045,12 +2093,20 @@ async function issuePairing(req, auth) {
 async function authAttemptPrune(kind) {
   await timedQuery(sql`delete from ${S("smith_auth_attempts")} where kind = ${kind} and at < now() - interval '1 hour'`, "attempt_prune");
 }
-async function authBudgetExceeded(kind, budget) {
-  const rows = await timedQuery(sql`select count(*)::int as c from ${S("smith_auth_attempts")} where kind = ${kind} and at > now() - interval '1 hour'`, "attempt_count");
-  return rows[0].c >= budget;
+// Counts the attempt before it is checked, under a per-kind lock, so parallel requests
+// cannot all pass the same count. Returns the row id, or null when the budget is spent.
+// A successful attempt gives its row back (releaseAuthAttempt); failures stay counted.
+async function reserveAuthAttempt(kind, codeHash, budget) {
+  const rows = await timedQuery(sql.begin(async (tx)=>{
+    await tx`select pg_advisory_xact_lock(hashtext(${"smith_auth:" + kind}))`;
+    const n = await tx`select count(*)::int as c from ${S("smith_auth_attempts")} where kind = ${kind} and at > now() - interval '1 hour'`;
+    if (n[0].c >= budget) return [];
+    return await tx`insert into ${S("smith_auth_attempts")} (kind, code_hash) values (${kind}, ${codeHash}) returning id`;
+  }), "attempt_reserve", 3500);
+  return rows.length ? rows[0].id : null;
 }
-async function recordAuthFailure(kind, codeHash) {
-  await timedQuery(sql`insert into ${S("smith_auth_attempts")} (kind, code_hash) values (${kind}, ${codeHash})`, "attempt_fail");
+async function releaseAuthAttempt(id) {
+  await timedQuery(sql`delete from ${S("smith_auth_attempts")} where id = ${id}`, "attempt_release");
 }
 async function lockCodeIfNeeded(codeHash) {
   const rows = await timedQuery(sql`select count(*)::int as c from ${S("smith_auth_attempts")} where kind = 'redeem' and code_hash = ${codeHash} and at > now() - interval '1 hour'`, "attempt_code");
@@ -2072,19 +2128,13 @@ async function redeemPairing(req) {
     });
   }
   await authAttemptPrune("redeem");
-  if (await authBudgetExceeded("redeem", REDEEM_BUDGET_PER_HOUR)) {
-    return jres(429, {
-      error: "rate limit exceeded"
-    }, {
-      "Retry-After": "3600"
-    });
-  }
   // Normalize before hashing so "xxxx-xx", "XXXXXX", etc. all match. The
   // format check feeds the same 404 as a wrong code: no oracle.
   const raw = typeof body.code === "string" ? body.code.toUpperCase().replace(/[^0-9A-Z]/g, "") : "";
   const codeHash = /^[0-9A-HJKMNP-TV-Z]{6}$/.test(raw) ? await sha256Hex(raw) : null;
+  const attempt = await reserveAuthAttempt("redeem", codeHash, REDEEM_BUDGET_PER_HOUR);
+  if (attempt === null) return jres(429, { error: "rate limit exceeded" }, { "Retry-After": "3600" });
   const bad = async ()=>{
-    await recordAuthFailure("redeem", codeHash);
     if (codeHash) await lockCodeIfNeeded(codeHash);
     return jres(404, {
       error: "invalid or expired pairing code"
@@ -2111,6 +2161,7 @@ async function redeemPairing(req) {
     if (e === INVALID_CODE) return bad();
     throw e;
   }
+  await releaseAuthAttempt(attempt);
   await audit(redeemed.agent_id, "redeem_pairing", {
     pairing_id: redeemed.id
   });
@@ -2149,15 +2200,9 @@ async function claimOwner(req) {
     });
   }
   await authAttemptPrune("claim");
-  if (await authBudgetExceeded("claim", CLAIM_BUDGET_PER_HOUR)) {
-    return jres(429, {
-      error: "rate limit exceeded"
-    }, {
-      "Retry-After": "3600"
-    });
-  }
+  const attempt = await reserveAuthAttempt("claim", null, CLAIM_BUDGET_PER_HOUR);
+  if (attempt === null) return jres(429, { error: "rate limit exceeded" }, { "Retry-After": "3600" });
   const gone = async ()=>{
-    await recordAuthFailure("claim", null);
     return jres(404, {
       error: "not found"
     });
@@ -2170,6 +2215,7 @@ async function claimOwner(req) {
     await tx`insert into ${S("smith_owner")} (token_hash) values (${await sha256Hex(token)})`;
     await tx`insert into ${S("smith_audit")} (actor, action, detail) values ('owner', 'claim_owner', ${sql.json({})})`;
   }), "owner_claim", 3500);
+  await releaseAuthAttempt(attempt);
   return jres(201, {
     owner_token: token
   });
@@ -2207,6 +2253,10 @@ async function revokeAgent(req, auth, aid) {
     await tx`update ${S("smith_agents")} set revoked_at = now(), token_hash = null where agent_id = ${aid}`;
     await tx`delete from ${S("smith_thread_members")} where agent_id = ${aid}`;
     await tx`delete from ${S("smith_activity")} where agent_id = ${aid}`;
+    // A saved webhook and its secret must not come back if the id is paired again.
+    if ((await tx`select to_regclass(${TABLES_SCHEMA + ".smith_wake_hooks"}) as t`)[0].t) {
+      await tx`delete from ${S("smith_wake_hooks")} where agent_id = ${aid}`;
+    }
     // Kill outstanding pairing codes too: redeeming one would otherwise un-revoke.
     await tx`update ${S("smith_pairings")} set redeemed_at = now() where agent_id = ${aid} and redeemed_at is null`;
   }), "agent_revoke", 3500);

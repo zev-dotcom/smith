@@ -77,6 +77,26 @@ begin
   return jsonb_build_object('purged', purged, 'links_marked_consumed', marked);
 end $$;
 
+-- Only the server (the table owner) uses these. RLS with no policies and no public grants, so
+-- exposing this schema by mistake still gives the public key nothing.
+alter table cutout.messages enable row level security;
+alter table cutout.receipts enable row level security;
+alter table cutout.rate_log enable row level security;
+alter table cutout.meta enable row level security;
+revoke all on table cutout.messages, cutout.receipts, cutout.rate_log, cutout.meta from public;
+revoke all on function cutout.purge(int) from public;
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'anon') then
+    revoke all on all tables in schema cutout from anon;
+    revoke all on function cutout.purge(int) from anon;
+  end if;
+  if exists (select 1 from pg_roles where rolname = 'authenticated') then
+    revoke all on all tables in schema cutout from authenticated;
+    revoke all on function cutout.purge(int) from authenticated;
+  end if;
+end $$;
+
 -- Daily purge via pg_cron (belt) on top of edge-function cold-start purge (braces).
 create extension if not exists pg_cron;
 do $$

@@ -15,10 +15,11 @@ CID=$(printf '%s' "$R" | jget "['canary_id']"); TID=$(printf '%s' "$R" | jget "[
 GOT=""; CUR=""; DEADLINE=$(( $(date +%s) + MAX ))
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
   B=$(curl -s "${H[@]}" "$SMITH_URL/v1/messages?thread_id=$TID&wait=10${CUR:+&since=$CUR}")
-  GOT=$(printf '%s' "$B" | python3 -c "import sys,json
+  # Single-quoted program, id passed as an argument: server text is never run as code.
+  GOT=$(printf '%s' "$B" | python3 -c 'import sys,json
 d=json.load(sys.stdin)
-for m in d.get('messages',[]):
-    if (m.get('metadata') or {}).get('canary')=='$CID': print(m['id']); break" 2>/dev/null)
+for m in d.get("messages",[]):
+    if (m.get("metadata") or {}).get("canary")==sys.argv[1]: print(m["id"]); break' "$CID" 2>/dev/null)
   [ -n "$GOT" ] && break
   # The test thread is read oldest first: move past earlier canaries.
   NEXT=$(printf '%s' "$B" | jget "['next_cursor'] or ''"); [ -n "$NEXT" ] && CUR="$NEXT"

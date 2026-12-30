@@ -432,7 +432,7 @@ s, r = req("PUT", RP, {"emoji": "\U0001F44D"}, PB); check("agent adds the same e
 s, r = req("PUT", RP, {"emoji": "\U0001F44D"}, OWN); check("duplicate reaction is idempotent", r["reactions"][0]["count"] == 2, r)
 s, r = req("PUT", RP, {"emoji": "hello"}, OWN); check("non-emoji -> 422", s == 422, s)
 s, r = req("PUT", RP, {"emoji": "\U0001F44D\U0001F44D"}, OWN); check("two graphemes -> 422", s == 422, s)
-s, r = req("PUT", RP, {"emoji": "\U0001F44D"}, PA); check("non-member agent cannot react (403)", s == 403, s)
+s, r = req("PUT", RP, {"emoji": "\U0001F44D"}, PA); check("non-member agent cannot react, and cannot tell the message exists (404)", s == 404, s)
 s, r = req("PUT", "/v1/messages/nope/reactions", {"emoji": "\U0001F44D"}, OWN); check("unknown message -> 404", s == 404, s)
 s, fd = req("GET", "/v1/owner/feed?thread_id=" + TA, tok=OWN); mine = [m for m in fd["messages"] if m["id"] == MID][0]
 check("feed carries reactions", mine["reactions"][0]["emoji"] == "\U0001F44D" and mine["reactions"][0]["count"] == 2, mine.get("reactions"))
