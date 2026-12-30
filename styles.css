@@ -528,6 +528,19 @@ html,body{overflow-x:hidden}
 .lb-stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;padding:16px}
 .lb-img{max-width:100%;max-height:100%;object-fit:contain;border-radius:8px}
 
+/* Attachment upload tray (Slice 3) */
+.att-tray{flex:none;display:flex;gap:8px;overflow-x:auto;padding:8px 14px 2px;background:var(--bg);border-top:1px solid var(--line)}
+.att-tray[hidden]{display:none}
+.att-stage{position:relative;flex:none;width:68px;height:68px;border-radius:12px;overflow:hidden;border:1.5px solid var(--line);background:var(--bg2)}
+.att-stage.busy{opacity:.65}
+.att-stage img{display:block;width:100%;height:100%;object-fit:cover}
+.att-rm{position:absolute;top:-6px;right:-6px;min-width:var(--tap);min-height:var(--tap);padding:9px;border:none;background:transparent;color:#fff;font-size:13px;font-weight:700;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center}
+.att-rm::before{content:"✕";width:26px;height:26px;border-radius:50%;background:rgba(0,0,0,.76);display:flex;align-items:center;justify-content:center}
+.att-rm:hover::before,.att-rm:focus-visible::before{background:#000}
+.att-rm:focus-visible{outline:2px solid var(--red);outline-offset:-4px;border-radius:50%}
+.screen.drop-active{outline:2px dashed var(--ink);outline-offset:-6px}
+.cbtn:disabled,.sendbtn:disabled,#composerInput:disabled{opacity:.5;cursor:default}
+
 .olderwrap{display:flex;justify-content:center;padding:8px 0 12px}
 .olderbtn{min-height:var(--tap);padding:0 18px;border:1.5px solid var(--line);border-radius:22px;background:var(--bg2);color:var(--ink2);font-family:inherit;font-size:14px;font-weight:600;cursor:pointer}
 .olderbtn:hover,.olderbtn:focus-visible{color:var(--ink);border-color:var(--ink)}

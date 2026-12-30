@@ -294,7 +294,7 @@ function agentPlat(agentId){
 }
 /* Registered = paired through Smith (has its own token). Legacy bus ids carried over
    from a pre-Smith bus have no Smith identity and are never offered to the user. */
-var SMITH_BUILD = "2026-12-30.1";
+var SMITH_BUILD = "2026-12-30.2";
 // Registered = holds a Smith token. (legacy_unverified stays true on seeded rows even after pairing.)
 function isRegistered(a){ return !!a.has_token && !a.revoked_at; }
 function indexAgents(list){
@@ -1238,9 +1238,12 @@ function jumpToMessage(id){
 function openThread(tid){
   initJumpBtn();
   clearAttCache();
+  clearStagedAtts();
   state.currentThread = tid;
+  syncComposerLock();
   msgIndex = {};
   clearReplyTarget();
+  if (heldUploads[tid]){ var held = heldUploads[tid]; delete heldUploads[tid]; held.replyToId = undefined; restoreUnsent(held); }
   state.feedCursor = null;
   stopThreadPoll();
   var t = state.threadById[tid];
@@ -1504,7 +1507,7 @@ var pendingSends = {};
 var OUTBOX_KEY = "smith.outbox";
 function loadOutbox(){ try { return JSON.parse(localStorage.getItem(OUTBOX_KEY) || "{}") || {}; } catch(e){ return {}; } }
 function saveOutbox(o){ try { localStorage.setItem(OUTBOX_KEY, JSON.stringify(o)); } catch(e){} }
-function outboxAdd(p){ var o = loadOutbox(); o[p.key] = { key: p.key, tid: p.tid, body: p.body, to: p.to, mentions: p.mentions, reply_to: p.reply_to, at: p.at }; saveOutbox(o); }
+function outboxAdd(p){ var o = loadOutbox(); o[p.key] = { key: p.key, tid: p.tid, body: p.body, to: p.to, mentions: p.mentions, attachments: p.attachments, reply_to: p.reply_to, at: p.at }; saveOutbox(o); }
 function outboxDrop(key){ var o = loadOutbox(); if (o[key]){ delete o[key]; saveOutbox(o); } }
 var sendChain = {};   // per thread: POSTs go out in tap order
 function pendingRow(p){
@@ -1541,16 +1544,28 @@ function postPending(p){
 }
 async function doPost(p){
   try {
+    var meta = {
+      client_key: p.key,
+      ...(p.mentions && p.mentions.length ? { mentions: p.mentions } : {}),
+      ...(p.attachments && p.attachments.length ? { attachments: p.attachments.map(function(a){ return { attachment_id: a.attachment_id, name: a.name }; }) } : {})
+    };
     var res = await api("POST", "/v1/messages", {
       thread_id: p.tid, from: "owner", to: p.to, type: "note", body: p.body, reply_to: p.reply_to,
-      metadata: { client_key: p.key, ...(p.mentions.length ? { mentions: p.mentions } : {}) },
+      metadata: meta,
       idempotency_key: p.key
     }, 15000); // a hung request becomes "Not sent" so the queue keeps moving; the same key makes the retry safe
     delete pendingSends[p.key]; outboxDrop(p.key);
     var row = pendingRow(p);
     if (p.tid !== state.currentThread){ if (row) row.remove(); return; }
+    var realMeta = {
+      client_key: p.key,
+      ...(p.mentions && p.mentions.length ? { mentions: p.mentions } : {}),
+      ...(res.metadata && Array.isArray(res.metadata.attachments)
+        ? { attachments: res.metadata.attachments }
+        : (p.attachments && p.attachments.length ? { attachments: p.attachments } : {}))
+    };
     var real = { id: res.id, from: "owner", to: p.to, type: "note", body: p.body, reply_to: p.reply_to, created_at: res.created_at || p.at,
-      metadata: { client_key: p.key, ...(p.mentions.length ? { mentions: p.mentions } : {}) } };
+      metadata: realMeta };
     if ($("threadMsgs").querySelector('[data-mid="' + CSS.escape(String(res.id)) + '"]')){ if (row) row.remove(); return; } // the stream got there first
     if (row) row.remove();
     appendMessages([real]);
@@ -1579,21 +1594,307 @@ function resumeOutbox(tid){
   });
   if (expired) toast(expired === 1 ? "An unsent message from over a day ago was discarded." : expired + " unsent messages from over a day ago were discarded.");
 }
-function sendMessage(){
+
+/* ---------- owner image upload (Slice 3) ---------- */
+var stagedAtts = [];
+var stagedNextId = 1;
+var uploadingTids = {};   // chats with a photo upload in flight; only their composer is locked
+var heldUploads = {};     // tid -> a photo message whose upload failed while another chat was open
+function uploadingHere(){ return !!uploadingTids[state.currentThread]; }
+var ATT_UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
+var ATT_RAW_MAX_BYTES = 30 * 1024 * 1024;
+var ATT_MAX_PIXELS = 40000000;
+var ATT_UPLOAD_MAX_DIM = 2048;
+var ATT_UPLOAD_TIMEOUT_MS = 20000;
+
+function syncComposerLock(){
+  var busy = uploadingHere();
+  ["sendBtn", "attachBtn", "composerInput", "mentionBtn"].forEach(function(id){ var el = $(id); if (el) el.disabled = busy; });
+  renderAttTray();
+}
+function setComposerUploadBusy(tid, busy){
+  if (busy) uploadingTids[tid] = true; else delete uploadingTids[tid];
+  syncComposerLock();
+}
+function clearStagedAtts(){
+  stagedAtts.forEach(function(it){
+    try { URL.revokeObjectURL(it.previewUrl); } catch (e) {}
+  });
+  stagedAtts = [];
+  renderAttTray();
+}
+function removeStagedAtt(sid){
+  if (uploadingHere()) return;
+  var removedIdx = -1;
+  for (var i = 0; i < stagedAtts.length; i++){
+    if (String(stagedAtts[i].sid) === String(sid)){
+      try { URL.revokeObjectURL(stagedAtts[i].previewUrl); } catch (e) {}
+      stagedAtts.splice(i, 1);
+      removedIdx = i;
+      break;
+    }
+  }
+  renderAttTray();
+  var tray = $("attTray");
+  if (removedIdx >= 0 && tray){
+    var btns = tray.querySelectorAll(".att-rm");
+    if (btns.length){
+      var nextBtn = btns[Math.min(removedIdx, btns.length - 1)];
+      if (nextBtn) nextBtn.focus();
+    } else if ($("attachBtn")){
+      $("attachBtn").focus();
+    }
+  }
+}
+function renderAttTray(){
+  var tray = $("attTray");
+  if (!tray) return;
+  if (!stagedAtts.length){
+    tray.hidden = true;
+    tray.innerHTML = "";
+    return;
+  }
+  tray.hidden = false;
+  tray.innerHTML = stagedAtts.map(function(it){
+    return '<div class="att-stage' + (uploadingHere() ? " busy" : "") + '">' +
+      '<img src="' + esc(it.previewUrl) + '" alt="">' +
+      '<button type="button" class="att-rm" data-rm-sid="' + esc(String(it.sid)) +
+        '" aria-label="Remove ' + esc(it.name) + '"' + (uploadingHere() ? " disabled" : "") + '></button>' +
+      "</div>";
+  }).join("");
+}
+function sanitizeUploadName(rawName, ext){
+  var base = String(rawName || "image").replace(/\.[^.]+$/, "");
+  base = base.replace(/[^A-Za-z0-9._ -]/g, "_").replace(/\s+/g, "-").replace(/^\.+/, "").replace(/\.+$/, "").slice(0, 72) || "image";
+  return base + "." + ext;
+}
+function inferImageMime(file){
+  var mime = String(file && file.type || "").toLowerCase();
+  var ext = (String(file && file.name || "").split(".").pop() || "").toLowerCase();
+  if (mime === "image/heic" || mime === "image/heif" || ext === "heic" || ext === "heif"){
+    return { ok: false, error: "HEIC photos aren't supported yet — convert to JPEG or PNG." };
+  }
+  if (!mime){
+    if (ext === "png") mime = "image/png";
+    else if (ext === "jpg" || ext === "jpeg") mime = "image/jpeg";
+    else if (ext === "webp") mime = "image/webp";
+  }
+  if (mime === "image/png" || mime === "image/jpeg" || mime === "image/jpg" || mime === "image/webp"){
+    return { ok: true, mime: mime === "image/jpg" ? "image/jpeg" : mime };
+  }
+  return { ok: false, error: "Only PNG, JPEG, or WebP images are supported." };
+}
+function canvasToBlob(cv, mime, quality){
+  return new Promise(function(resolve){
+    cv.toBlob(function(b){ resolve(b || null); }, mime, quality);
+  });
+}
+function prepareImageFile(file){
+  return new Promise(function(resolve, reject){
+    var info = inferImageMime(file);
+    if (!info.ok){ reject(new Error(info.error)); return; }
+    if (file && Number(file.size) > ATT_RAW_MAX_BYTES){
+      reject(new Error("Image is too large to process (max 30 MB source)."));
+      return;
+    }
+    var wantPng = info.mime === "image/png";
+    var srcUrl = URL.createObjectURL(file);
+    var img = new Image();
+    img.onload = async function(){
+      try {
+        var w = img.naturalWidth || img.width || 0;
+        var h = img.naturalHeight || img.height || 0;
+        if (!w || !h){ reject(new Error("Could not read image.")); return; }
+        if (w * h > ATT_MAX_PIXELS){ reject(new Error("Image resolution is too large.")); return; }
+        var scale = Math.min(1, ATT_UPLOAD_MAX_DIM / Math.max(w, h));
+        var tw = Math.max(1, Math.round(w * scale));
+        var th = Math.max(1, Math.round(h * scale));
+        var cv = document.createElement("canvas");
+        cv.width = tw; cv.height = th;
+        var ctx = cv.getContext("2d");
+        if (!ctx){ reject(new Error("Canvas unavailable.")); return; }
+        var outMime = wantPng ? "image/png" : "image/jpeg";
+        var outExt = wantPng ? "png" : "jpg";
+        if (!wantPng){
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, tw, th);
+        }
+        ctx.drawImage(img, 0, 0, tw, th);
+        var blob = await canvasToBlob(cv, outMime, wantPng ? undefined : 0.85);
+        // Fallback: if an encoded PNG exceeds 10 MB, flatten to JPEG instead of failing.
+        if (wantPng && blob && blob.size > ATT_UPLOAD_MAX_BYTES){
+          ctx.clearRect(0, 0, tw, th);
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, tw, th);
+          ctx.drawImage(img, 0, 0, tw, th);
+          outMime = "image/jpeg";
+          outExt = "jpg";
+          blob = await canvasToBlob(cv, outMime, 0.85);
+        }
+        if (!blob){ reject(new Error("Could not encode image.")); return; }
+        if (blob.size > ATT_UPLOAD_MAX_BYTES){
+          reject(new Error("Image exceeds 10 MB limit."));
+          return;
+        }
+        resolve({
+          blob: blob,
+          mime: outMime,
+          name: sanitizeUploadName(file.name, outExt),
+          size: blob.size
+        });
+      } catch (err){
+        reject(new Error("Could not process image."));
+      } finally {
+        try { URL.revokeObjectURL(srcUrl); } catch (e) {}
+      }
+    };
+    img.onerror = function(){
+      try { URL.revokeObjectURL(srcUrl); } catch (e) {}
+      reject(new Error("Unsupported or unreadable image."));
+    };
+    img.src = srcUrl;
+  });
+}
+async function stageImageFiles(fileList){
+  if (uploadingHere()){
+    toast("Upload in progress — try again in a moment.");
+    return;
+  }
+  var files = Array.prototype.slice.call(fileList || []);
+  if (!files.length) return;
+  var slots = ATT_MAX_RENDER - stagedAtts.length;
+  if (slots <= 0){ toast("Up to " + ATT_MAX_RENDER + " images per message."); return; }
+  if (files.length > slots){
+    toast("Up to " + ATT_MAX_RENDER + " images per message.");
+    files = files.slice(0, slots);
+  }
+  var tidAtStart = state.currentThread;
+  for (var i = 0; i < files.length; i++){
+    try {
+      var prep = await prepareImageFile(files[i]);
+      if (state.currentThread !== tidAtStart || uploadingHere()) return;
+      if (stagedAtts.length >= ATT_MAX_RENDER) break;
+      stagedAtts.push({
+        sid: stagedNextId++,
+        blob: prep.blob,
+        mime: prep.mime,
+        name: prep.name,
+        size: prep.size,
+        previewUrl: URL.createObjectURL(prep.blob)
+      });
+      renderAttTray();
+    } catch (err){
+      toast(err && err.message ? err.message : "Could not attach image.");
+    }
+  }
+}
+async function uploadOneAttachment(tid, item){
+  var q = "thread_id=" + encodeURIComponent(tid) + "&name=" + encodeURIComponent(item.name);
+  var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  var timer = ctrl ? setTimeout(function(){ ctrl.abort(); }, ATT_UPLOAD_TIMEOUT_MS) : null;
+  var res;
+  try {
+    res = await fetch(baseUrl() + "/v1/attachments?" + q, {
+      method: "POST",
+      headers: {
+        "Authorization": "Bearer " + token(),
+        "Content-Type": item.mime
+      },
+      body: item.blob,
+      signal: ctrl ? ctrl.signal : undefined
+    });
+  } catch (err){
+    if (err && err.name === "AbortError"){
+      throw new Error("Upload timed out — please try again.");
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  var data = null;
+  try { data = await res.json(); } catch (e) {}
+  if (!res.ok){
+    var msg = (data && data.error) || ("Upload failed (" + res.status + ")");
+    if (res.status === 413) msg = "Image exceeds 10 MB limit.";
+    else if (res.status === 415) msg = "Unsupported image type.";
+    else if (res.status === 429) msg = "Upload limit reached — try again later.";
+    var err = new Error(msg); err.status = res.status; throw err;
+  }
+  if (!data || typeof data.attachment_id !== "string" || !/^[A-Za-z0-9_-]{4,64}$/.test(data.attachment_id)){
+    throw new Error("Unexpected server response for upload.");
+  }
+  return {
+    attachment_id: data.attachment_id,
+    name: data.name || item.name,
+    mime: data.mime || item.mime,
+    size: data.size || item.size,
+    url: "/v1/attachments/" + encodeURIComponent(data.attachment_id)
+  };
+}
+async function rollbackUploadedAttachments(list){
+  var jobs = (list || []).map(function(a){
+    if (!a || !a.attachment_id) return Promise.resolve();
+    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    if (ctrl) setTimeout(function(){ ctrl.abort(); }, ATT_UPLOAD_TIMEOUT_MS);
+    return fetch(baseUrl() + "/v1/attachments/" + encodeURIComponent(a.attachment_id), {
+      signal: ctrl ? ctrl.signal : undefined,
+      method: "DELETE",
+      headers: { "Authorization": "Bearer " + token() }
+    }).catch(function(){});
+  });
+  await Promise.all(jobs);
+}
+/* Put a photo message back into the composer after its upload failed. */
+function restoreUnsent(h){
+  var input = $("composerInput");
+  // Keep anything already typed; the unsent text goes in front of it.
+  if (h.text){ input.value = input.value ? h.text + "\n" + input.value : h.text; Object.assign(mentionPicks, h.picks); draftKey = null; growComposer(); }
+  h.batch.forEach(function(it){ it.previewUrl = URL.createObjectURL(it.blob); });
+  stagedAtts = h.batch.concat(stagedAtts).slice(0, ATT_MAX_RENDER);
+  renderAttTray();
+  if (h.replyToId) setReplyTarget(h.replyToId);
+}
+async function sendMessage(){
+  if (uploadingHere()) return;
   var tid = state.currentThread;
   var input = $("composerInput");
-  var body = input.value.trim();
-  if (!tid || !body) return;   // a double tap finds the composer already empty
+  var text = input.value, body = text.trim();
+  if (!tid || (!body && !stagedAtts.length)) return;   // a double tap finds the composer already empty
+  var picks = mentionPicks;
+  var mentions = Object.keys(picks).filter(function(id){ return body.indexOf("@" + picks[id]) >= 0; });
+  var replyToId = state.replyTarget ? state.replyTarget.id : undefined;
   var t = state.threadById[tid];
   var members = (t && t.members || []).filter(function(m){ return m.agent_id !== "owner"; });
   var to = members.length === 1 ? members[0].agent_id : "*";
-  var mentions = Object.keys(mentionPicks).filter(function(id){ return body.indexOf("@" + mentionPicks[id]) >= 0; });
-  var p = { key: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random()), tid: tid, body: body, to: to,
-    mentions: mentions, reply_to: state.replyTarget ? state.replyTarget.id : undefined, at: new Date().toISOString() };
-  pendingSends[p.key] = p; outboxAdd(p);
+  var batch = stagedAtts.slice();
+  // Take the message out of the composer now, so switching chats mid-upload cannot lose or move it.
   clearReplyTarget();
   input.value = ""; growComposer(); mentionPicks = {}; closeMentionPop(); draftKey = null;
-  showPending(p);
+  var uploaded = [];
+  if (batch.length){
+    clearStagedAtts();
+    setComposerUploadBusy(tid, true);
+    try {
+      for (var i = 0; i < batch.length; i++){
+        uploaded.push(await uploadOneAttachment(tid, batch[i]));
+      }
+    } catch (err){
+      setComposerUploadBusy(tid, false);   // unlock first; cleanup runs in the background
+      rollbackUploadedAttachments(uploaded);
+      var held = { text: text, picks: picks, batch: batch, replyToId: replyToId };
+      var why = err && err.message ? err.message : "Could not upload image.";
+      if (state.currentThread === tid){ restoreUnsent(held); toast(why); }
+      else { heldUploads[tid] = held; toast("Photo not sent to " + (t && t.name || "the other chat") + ". Open it to try again."); }
+      return;
+    }
+    setComposerUploadBusy(tid, false);
+    if (!body) body = uploaded.length === 1 ? "[image]" : "[" + uploaded.length + " images]";
+  }
+  var p = { key: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random()), tid: tid, body: body, to: to,
+    mentions: mentions, attachments: uploaded.length ? uploaded : undefined,
+    reply_to: replyToId, at: new Date().toISOString() };
+  pendingSends[p.key] = p; outboxAdd(p);
+  if (state.currentThread === tid) showPending(p);
   postPending(p);
 }
 
@@ -2546,6 +2847,66 @@ $("mentionBtn").addEventListener("click", function(){
   var np = pos + need.length + 1; try { input.setSelectionRange(np, np); } catch(e){}
   updateMentionPop();
 });
+(function wireAttachmentUpload(){
+  var btn = $("attachBtn"), inp = $("attachInput"), tray = $("attTray"), scr = $("scr-thread");
+  if (btn && inp){
+    btn.addEventListener("click", function(){ if (!uploadingHere()) inp.click(); });
+    inp.addEventListener("change", function(){
+      if (inp.files && inp.files.length) stageImageFiles(inp.files);
+      inp.value = "";
+    });
+  }
+  if (tray){
+    tray.addEventListener("click", function(e){
+      var rm = e.target.closest && e.target.closest("[data-rm-sid]");
+      if (rm) removeStagedAtt(rm.dataset.rmSid);
+    });
+  }
+  $("composerInput").addEventListener("paste", function(e){
+    var items = e.clipboardData && e.clipboardData.items;
+    if (!items || !items.length) return;
+    var imgs = [];
+    var hasText = false;
+    for (var i = 0; i < items.length; i++){
+      if (items[i].kind === "file" && /^image\//i.test(items[i].type)){
+        var f = items[i].getAsFile();
+        if (f) imgs.push(f);
+      } else if (items[i].kind === "string" && items[i].type === "text/plain"){
+        hasText = true;
+      }
+    }
+    if (imgs.length){
+      if (!hasText) e.preventDefault();
+      stageImageFiles(imgs);
+    }
+  });
+  if (scr){
+    var dragDepth = 0;
+    function clearDrag(){ dragDepth = 0; scr.classList.remove("drop-active"); }
+    scr.addEventListener("dragenter", function(e){
+      if (!e.dataTransfer || Array.prototype.indexOf.call(e.dataTransfer.types || [], "Files") < 0) return;
+      e.preventDefault(); dragDepth++; scr.classList.add("drop-active");
+    });
+    scr.addEventListener("dragover", function(e){
+      if (!e.dataTransfer || Array.prototype.indexOf.call(e.dataTransfer.types || [], "Files") < 0) return;
+      e.preventDefault();
+    });
+    scr.addEventListener("dragleave", function(){
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) scr.classList.remove("drop-active");
+    });
+    scr.addEventListener("drop", function(e){
+      clearDrag();
+      // Leave dragged text alone; only take over file drops.
+      if (!e.dataTransfer || Array.prototype.indexOf.call(e.dataTransfer.types || [], "Files") < 0) return;
+      e.preventDefault();
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length){
+        stageImageFiles(e.dataTransfer.files);
+      }
+    });
+    window.addEventListener("dragend", clearDrag);
+  }
+})();
 $("threadSearch").addEventListener("input", function(e){
   state.search = e.target.value;
   renderThreadList();
