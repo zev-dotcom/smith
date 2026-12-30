@@ -294,7 +294,7 @@ function agentPlat(agentId){
 }
 /* Registered = paired through Smith (has its own token). Legacy bus ids carried over
    from a pre-Smith bus have no Smith identity and are never offered to the user. */
-var SMITH_BUILD = "2026-12-29.2";
+var SMITH_BUILD = "2026-12-29.4";
 // Registered = holds a Smith token. (legacy_unverified stays true on seeded rows even after pairing.)
 function isRegistered(a){ return !!a.has_token && !a.revoked_at; }
 function indexAgents(list){
@@ -570,7 +570,7 @@ function setRx(row, list){
   if (!html) return;
   var tmp = document.createElement("div"); tmp.innerHTML = html;
   if (old){ if (old.innerHTML !== tmp.firstChild.innerHTML) old.innerHTML = tmp.firstChild.innerHTML; }
-  else { var b = row.querySelector(".bub"); if (b) b.insertAdjacentElement("afterend", tmp.firstChild); }
+  else { var b = row.querySelector(".att-files") || row.querySelector(".att-grid") || row.querySelector(".bub"); if (b) b.insertAdjacentElement("afterend", tmp.firstChild); }
 }
 function applyReactions(map){
   var box = $("threadMsgs"); if (!box || !map) return;
@@ -590,14 +590,292 @@ async function toggleRx(mid, emoji){
     setRx(row, r.reactions || []);
   } catch (e){ toast("Could not react"); }
 }
-function openReactBar(mid){
+/* ---------- attachments (Slice 1) ---------- */
+var attCache = new Map();
+var attInflight = new Map();
+var attQueue = [];
+var attActiveFetches = 0;
+var ATT_MAX_CONCURRENT = 4;
+var ATT_CACHE_MAX = 30;
+var ATT_MAX_RENDER = 10;
+var attGen = 0;
+var attObserver = null;
+
+function fmtBytes(n){
+  var v = Number(n);
+  if (!Number.isFinite(v) || v <= 0) return "";
+  if (v < 1024) return v + " B";
+  if (v < 1024 * 1024) return (v / 1024).toFixed(v < 10240 ? 1 : 0) + " KB";
+  return (v / (1024 * 1024)).toFixed(1) + " MB";
+}
+function isImageMime(m){ return /^image\/(png|jpeg|jpg|webp)$/i.test(String(m || "")); }
+function attCacheSet(id, blobUrl){
+  if (attCache.has(id)){
+    var prev = attCache.get(id);
+    attCache.delete(id);
+    if (prev && prev.blobUrl !== blobUrl){ try { URL.revokeObjectURL(prev.blobUrl); } catch (e) {} }
+  }
+  attCache.set(id, { blobUrl: blobUrl });
+  while (attCache.size > ATT_CACHE_MAX){
+    var oldestKey = attCache.keys().next().value;
+    var oldest = attCache.get(oldestKey);
+    attCache.delete(oldestKey);
+    if (oldest && oldest.blobUrl){ try { URL.revokeObjectURL(oldest.blobUrl); } catch (e) {} }
+  }
+}
+function clearAttCache(){
+  attGen++;
+  attCache.forEach(function(v){
+    try { URL.revokeObjectURL(v.blobUrl); } catch (e) {}
+  });
+  attCache.clear();
+  attInflight.clear();
+  var aborted = attQueue.splice(0, attQueue.length);
+  aborted.forEach(function(j){ j.reject(new Error("aborted")); });
+  if (attObserver){ try { attObserver.disconnect(); } catch (e) {} attObserver = null; }
+}
+function attUrlFor(a){
+  var id = a && typeof a.attachment_id === "string" ? a.attachment_id : "";
+  if (!/^[A-Za-z0-9_-]{4,64}$/.test(id)) return "";
+  return "/v1/attachments/" + encodeURIComponent(id);
+}
+function attHtml(msg){
+  var raw = msg.metadata && Array.isArray(msg.metadata.attachments) ? msg.metadata.attachments : [];
+  if (!raw.length) return "";
+  var list = raw.slice(0, ATT_MAX_RENDER);
+  var imgs = [], files = [];
+  list.forEach(function(a){
+    if (!a || !attUrlFor(a)) return;
+    if (isImageMime(a.mime)) imgs.push(a); else files.push(a);
+  });
+  var out = "";
+  if (imgs.length){
+    out += '<div class="att-grid' + (imgs.length === 1 ? " single" : "") + '">' + imgs.map(function(a){
+      var u = attUrlFor(a);
+      var sz = fmtBytes(a.size);
+      var nm = String(a.name || "image");
+      return '<button type="button" class="att-thumb loading" data-att-id="' + esc(a.attachment_id) +
+        '" data-att-url="' + esc(u) + '" data-att-name="' + esc(nm) + '" data-att-size="' + esc(sz) +
+        '" aria-label="View image ' + esc(nm) + '">' +
+        '<img class="att-img" alt="" decoding="async">' +
+        '<span class="att-errlabel" aria-hidden="true">Failed to load · Retry</span></button>';
+    }).join("") + "</div>";
+  }
+  if (files.length){
+    out += '<div class="att-files">' + files.map(function(a){
+      var u = attUrlFor(a);
+      var sz = fmtBytes(a.size);
+      var nm = String(a.name || "file");
+      return '<button type="button" class="att-file" data-att-id="' + esc(a.attachment_id) +
+        '" data-att-url="' + esc(u) + '" data-att-name="' + esc(nm) + '">' +
+        '<span class="att-ficon" aria-hidden="true">📎</span>' +
+        '<span class="att-fname">' + esc(nm) + "</span>" +
+        (sz ? '<span class="att-fsize">' + esc(sz) + "</span>" : "") + "</button>";
+    }).join("") + "</div>";
+  }
+  return out;
+}
+function fetchAttBlob(id, url){
+  if (attCache.has(id)){
+    var hit = attCache.get(id);
+    attCache.delete(id);
+    attCache.set(id, hit);
+    return Promise.resolve(hit.blobUrl);
+  }
+  if (attInflight.has(id)) return attInflight.get(id);
+  var gen = attGen;
+  var p = new Promise(function(resolve, reject){
+    attQueue.push({ id: id, url: url, gen: gen, resolve: resolve, reject: reject });
+    pumpAttQueue();
+  });
+  attInflight.set(id, p);
+  return p;
+}
+function pumpAttQueue(){
+  while (attActiveFetches < ATT_MAX_CONCURRENT && attQueue.length){
+    var job = attQueue.shift();
+    if (job.gen !== attGen){ job.reject(new Error("aborted")); continue; }
+    attActiveFetches++;
+    (function(j){
+      fetch(baseUrl() + j.url, { headers: { "Authorization": "Bearer " + token() } })
+        .then(function(r){ if (!r.ok) throw new Error("att " + r.status); return r.blob(); })
+        .then(function(bl){
+          if (j.gen !== attGen){
+            j.reject(new Error("aborted"));
+            return;
+          }
+          var bu = URL.createObjectURL(bl);
+          attCacheSet(j.id, bu);
+          attInflight.delete(j.id);
+          j.resolve(bu);
+        })
+        .catch(function(err){
+          if (j.gen === attGen) attInflight.delete(j.id);
+          j.reject(err);
+        })
+        .finally(function(){
+          attActiveFetches = Math.max(0, attActiveFetches - 1);
+          pumpAttQueue();
+        });
+    })(job);
+  }
+}
+function loadThumb(btn){
+  if (!btn || btn.dataset.loaded === "1") return;
+  var id = btn.dataset.attId, url = btn.dataset.attUrl, nm = btn.dataset.attName || "image";
+  if (!id || !url) return;
+  btn.classList.remove("att-err");
+  btn.classList.add("loading");
+  btn.setAttribute("aria-label", "View image " + nm);
+  fetchAttBlob(id, url).then(function(bu){
+    if (!btn.isConnected) return;
+    var img = btn.querySelector(".att-img");
+    if (img) img.src = bu;
+    btn.dataset.loaded = "1";
+    btn.classList.remove("loading", "att-err");
+  }).catch(function(err){
+    if (!btn.isConnected || (err && err.message === "aborted")) return;
+    btn.classList.remove("loading");
+    btn.classList.add("att-err");
+    btn.setAttribute("aria-label", "Failed to load " + nm + ", tap to retry");
+  });
+}
+function hydrateAttachments(root){
+  var nodes = (root || document).querySelectorAll('.att-thumb:not([data-observed="1"])');
+  if (!nodes.length) return;
+  if (typeof IntersectionObserver !== "undefined"){
+    if (!attObserver){
+      attObserver = new IntersectionObserver(function(entries){
+        entries.forEach(function(en){
+          if (en.isIntersecting){
+            attObserver.unobserve(en.target);
+            loadThumb(en.target);
+          }
+        });
+      }, { root: $("threadMsgs"), rootMargin: "200px 0px" });
+    }
+    nodes.forEach(function(n){ n.dataset.observed = "1"; attObserver.observe(n); });
+  } else {
+    nodes.forEach(function(n){ n.dataset.observed = "1"; loadThumb(n); });
+  }
+}
+function triggerBlobDownload(blobUrl, name){
+  var a = document.createElement("a");
+  a.href = blobUrl;
+  a.download = name || "download";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+var lbKeyHandler = null;
+var lbToken = 0;
+var lbPrevFocus = null;
+var lbPrevOverflow = "";
+function closeLightbox(){
+  lbToken++;
+  var lb = document.getElementById("lightbox");
+  if (lb) lb.remove();
+  if (lbKeyHandler){ document.removeEventListener("keydown", lbKeyHandler); lbKeyHandler = null; }
+  document.body.style.overflow = lbPrevOverflow;
+  if (lbPrevFocus && typeof lbPrevFocus.focus === "function" && lbPrevFocus.isConnected){
+    try { lbPrevFocus.focus(); } catch (e) {}
+  }
+  lbPrevFocus = null;
+}
+function openLightbox(id, url, name, size){
+  closeLightbox();
+  var myToken = ++lbToken;
+  lbPrevFocus = document.activeElement;
+  lbPrevOverflow = document.body.style.overflow || "";
+  document.body.style.overflow = "hidden";
+  var lb = el("div", "lightbox"); lb.id = "lightbox";
+  lb.setAttribute("role", "dialog");
+  lb.setAttribute("aria-modal", "true");
+  lb.setAttribute("aria-label", name || "Image preview");
+  lb.innerHTML =
+    '<div class="lb-bar">' +
+      '<div class="lb-meta"><span class="lb-name">' + esc(name || "image") + "</span>" +
+        (size ? ' <span class="lb-size">' + esc(size) + "</span>" : "") + "</div>" +
+      '<div class="lb-acts">' +
+        '<button type="button" class="lb-btn" id="lbDl">Download</button>' +
+        '<button type="button" class="lb-btn lb-x" id="lbClose" aria-label="Close">✕</button>' +
+      "</div>" +
+    "</div>" +
+    '<div class="lb-stage"><img class="lb-img" id="lbImg" alt=""></div>';
+  var im = lb.querySelector("#lbImg");
+  var dl = lb.querySelector("#lbDl");
+  var cl = lb.querySelector("#lbClose");
+  lb.addEventListener("click", function(e){
+    if (e.target === lb || e.target.classList.contains("lb-stage") || e.target === cl) closeLightbox();
+  });
+  lbKeyHandler = function(e){
+    if (e.key === "Escape"){ closeLightbox(); return; }
+    if (e.key === "Tab"){
+      var focusables = [dl, cl].filter(Boolean);
+      if (!focusables.length) return;
+      var idx = focusables.indexOf(document.activeElement);
+      e.preventDefault();
+      var next = e.shiftKey ? (idx <= 0 ? focusables.length - 1 : idx - 1) : (idx + 1) % focusables.length;
+      focusables[next].focus();
+    }
+  };
+  document.addEventListener("keydown", lbKeyHandler);
+  document.body.appendChild(lb);
+  if (cl) cl.focus();
+  fetchAttBlob(id, url).then(function(bu){
+    if (myToken !== lbToken || !lb.isConnected) return;
+    if (im) im.src = bu;
+    if (dl) dl.addEventListener("click", function(){ triggerBlobDownload(bu, name); });
+  }).catch(function(err){
+    if (myToken !== lbToken || !lb.isConnected) return;
+    if (!err || err.message !== "aborted") toast("Could not load image");
+    closeLightbox();
+  });
+}
+function downloadAttFile(id, url, name){
+  fetchAttBlob(id, url).then(function(bu){
+    triggerBlobDownload(bu, name);
+  }).catch(function(err){
+    if (!err || err.message !== "aborted") toast("Could not download file");
+  });
+}
+function copyMsgText(mid){
+  var escId = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(String(mid)) : String(mid).replace(/["\\]/g, "");
+  var row = $("threadMsgs").querySelector('[data-mid="' + escId + '"]');
+  var bub = row && row.querySelector(".bub");
+  var txt = bub ? bub.innerText : "";
+  if (!txt){ toast("Nothing to copy"); return; }
+  if (navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(txt).then(function(){ toast("Copied"); }).catch(function(){ toast("Could not copy"); });
+  } else {
+    toast("Copy unavailable");
+  }
+}
+function openReactBar(mid, opts){
+  opts = opts || {};
   closeSheet();
   var sh = el("div", "sheet"); sh.id = "sheet";
+  var extra = opts.fromLongPress
+    ? '<button type="button" class="sheetbtn" data-act="reply">↩ Reply</button>' +
+      '<button type="button" class="sheetbtn" data-act="copy">Copy text</button>'
+    : "";
   sh.innerHTML = '<div class="sheetbox" role="dialog" aria-label="React"><div class="rxbar">' +
     QUICK_RX.map(function(e){ return '<button type="button" class="rxpick" data-e="' + esc(e) + '">' + esc(e) + "</button>"; }).join("") +
-    '</div><button type="button" class="sheetbtn cancel">Cancel</button></div>';
+    '</div>' + extra + '<button type="button" class="sheetbtn cancel">Cancel</button></div>';
+  // Opened by a long press: the finger is still down, and lifting it can fire a
+  // click on whatever now sits under it. Ignore clicks until a fresh press.
+  var armed = !opts.fromLongPress;
+  sh.addEventListener("pointerdown", function(){ armed = true; });
   sh.addEventListener("click", function(e){
+    if (!armed && e.detail !== 0) return;
     if (e.target === sh || e.target.classList.contains("cancel")) return closeSheet();
+    var act = e.target.closest("[data-act]");
+    if (act){
+      closeSheet();
+      if (act.dataset.act === "reply") setReplyTarget(mid);
+      else if (act.dataset.act === "copy") copyMsgText(mid);
+      return;
+    }
     var b = e.target.closest(".rxpick"); if (!b) return;
     closeSheet();
     toggleRx(mid, b.dataset.e);
@@ -667,11 +945,14 @@ function msgHtml(msg){
     return '<div class="msgrow them actrow" data-mid="' + esc(msg.id) + '"><div class="who">' + esc(agentLabel(msg.from)) + "</div>" + actCard(aa) +
       (msg.created_at ? '<div class="rcpt">' + esc(fmtClock(msg.created_at)) + "</div>" : "") + "</div>";
   }
+  var atts = attHtml(msg);
+  var hasBody = String(msg.body || "").length > 0;
+  var bub = hasBody ? '<div class="bub">' + bodyHtml(msg) + "</div>" : "";
   if (mine){
     var lbl = metaLine(msg);
     return '<div class="msgrow msg-out" data-mid="' + esc(msg.id) + '" data-ts="' + esc(msg.created_at || "") + '">' +
       (msg.to && msg.to !== "*" && msg.to !== "owner" ? '<div class="who out">' + toChip(msg) + "</div>" : "") + replyChip(msg) +
-      '<div class="bub">' + bodyHtml(msg) + "</div>" + rxHtml(msg.reactions) + replyButtonHtml(msg) +
+      bub + atts + rxHtml(msg.reactions) + replyButtonHtml(msg) +
       (lbl ? '<div class="rcpt">' + lbl + "</div>" : "") + "</div>";
   }
   var nm = esc(agentLabel(msg.from));
@@ -680,7 +961,7 @@ function msgHtml(msg){
     (plat ? ' <span class="plat">' + esc(String(plat).toUpperCase()) + "</span>" : "") + toChip(msg) + "</div>" + replyChip(msg);
   var tm = msg.created_at ? '<div class="rcpt"><span class="mt" data-short="' + esc(fmtClock(msg.created_at)) + '" data-full="' + esc(fmtFull(msg.created_at)) + '">' + esc(fmtClock(msg.created_at)) + "</span></div>" : "";
   return '<div class="msgrow them' + (mentionsMe(msg) ? " ment-me" : "") + '" data-mid="' + esc(msg.id) + '">' + who +
-    '<div class="bub">' + bodyHtml(msg) + "</div>" + rxHtml(msg.reactions) + replyButtonHtml(msg) + tm + "</div>";
+    bub + atts + rxHtml(msg.reactions) + replyButtonHtml(msg) + tm + "</div>";
 }
 /* Cue dots: rendered ONLY from the working array handed in. Empty => nothing. */
 function workingPillHtml(working){
@@ -738,6 +1019,7 @@ function appendMessages(msgs, opts){
     }
   });
   box.dataset.lastday = lastDay;
+  hydrateAttachments(box);
 }
 function toggleFull(mt){
   if (!mt) return;
@@ -821,8 +1103,20 @@ function jumpToMessage(id){
 (function wireReplyGestures(){
   var box = $("threadMsgs");
   var swipe = null;
+  var lpTimer = null;
+  var lpVisualTimer = null;
+  var lpSuppressUntil = 0;
+  var lpSuppressMid = null;
+  function clearLongPress(){
+    if (lpTimer){ clearTimeout(lpTimer); lpTimer = null; }
+    if (lpVisualTimer){ clearTimeout(lpVisualTimer); lpVisualTimer = null; }
+  }
   function resetSwipe(){
-    if (swipe && swipe.row){ swipe.row.style.transform = ""; swipe.row.classList.remove("swiping"); }
+    clearLongPress();
+    if (swipe && swipe.row){
+      swipe.row.style.transform = "";
+      swipe.row.classList.remove("swiping", "lp-active");
+    }
     swipe = null;
   }
   function isGesturePointer(e){
@@ -831,21 +1125,52 @@ function jumpToMessage(id){
     return e.pointerType === "touch" || e.pointerType === "pen";
   }
   box.addEventListener("click", function(e){
+    if (Date.now() < lpSuppressUntil && lpSuppressMid){
+      var crow = e.target.closest && e.target.closest(".msgrow[data-mid]");
+      if (crow && crow.dataset.mid === lpSuppressMid){
+        lpSuppressUntil = 0;
+        lpSuppressMid = null;
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+    }
     var act = e.target.closest("[data-reply-act]");
     if (act){ setReplyTarget(act.dataset.replyAct); return; }
-
+  }, true);
+  // Suppress native contextmenu only when a touch long-press just fired
+  // (desktop right-click still preserves copy / open-link / inspect).
+  box.addEventListener("contextmenu", function(e){
+    if (Date.now() < lpSuppressUntil){ e.preventDefault(); }
   });
-  // No contextmenu handler: desktop right-click keeps copy / open-link /
-  // inspect. Touch long-press-to-copy is left fully native on touch;
-  // -webkit-touch-callout:none (styles.css) only suppresses callout
-  // artifacts during an active swipe.
   box.addEventListener("pointerdown", function(e){
     if (!isGesturePointer(e)) return;
-    if (e.target.closest("[data-reply-act],[data-quote-to],[data-react-act]")) return;
-    var row = e.target.closest(".msgrow");
-    if (!row) return;
+    if (swipe) return; // ignore secondary finger while a gesture is active
+    var onAtt = !!e.target.closest(".att-thumb,.att-file");
+    if (!onAtt && e.target.closest("a,button,[data-reply-act],[data-quote-to],[data-react-act]")) return;
+    var row = e.target.closest(".msgrow[data-mid]");
+    if (!row || String(row.dataset.mid || "").indexOf("pending-") === 0) return;
+    clearLongPress();
     swipe = { row: row, mid: row.dataset.mid, pointerId: e.pointerId,
-              x: e.clientX, y: e.clientY, dx: 0, active: false };
+              x: e.clientX, y: e.clientY, dx: 0, active: false, longPressed: false };
+    var onBub = onAtt || !!e.target.closest(".bub");
+    if (onBub){
+      lpVisualTimer = setTimeout(function(){
+        lpVisualTimer = null;
+        if (swipe && !swipe.active && swipe.row === row) row.classList.add("lp-active");
+      }, 120);
+      lpTimer = setTimeout(function(){
+        lpTimer = null;
+        if (!swipe || swipe.active || swipe.row !== row) return;
+        swipe.longPressed = true;
+        lpSuppressMid = swipe.mid;
+        lpSuppressUntil = Date.now() + 800;
+        if (navigator.vibrate){ try { navigator.vibrate(12); } catch (err) {} }
+        var mid = swipe.mid;
+        resetSwipe();
+        openReactBar(mid, { fromLongPress: true });
+      }, 420);
+    }
     // Capture on the row so pointerup/cancel still reach us (via bubbling
     // to the delegated listeners, or the window fallbacks) even when the
     // drag leaves #threadMsgs mid-swipe.
@@ -854,6 +1179,10 @@ function jumpToMessage(id){
   box.addEventListener("pointermove", function(e){
     if (!swipe || e.pointerId !== swipe.pointerId) return;
     var dx = e.clientX - swipe.x, dy = e.clientY - swipe.y;
+    if (Math.hypot(dx, dy) > 10){
+      clearLongPress();
+      if (swipe.row) swipe.row.classList.remove("lp-active");
+    }
     if (!swipe.active){
       if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)){ resetSwipe(); return; }
       if (dx > 10 && Math.abs(dx) > Math.abs(dy)){ swipe.active = true; swipe.row.classList.add("swiping"); }
@@ -864,9 +1193,9 @@ function jumpToMessage(id){
   });
   function endSwipe(commit){
     if (!swipe) return;
-    var mid = swipe.mid, wasActive = swipe.active, dx = swipe.dx;
+    var mid = swipe.mid, wasActive = swipe.active, dx = swipe.dx, wasLp = swipe.longPressed;
     resetSwipe();
-    if (commit && wasActive && dx > 56) setReplyTarget(mid);
+    if (!wasLp && commit && wasActive && dx > 56) setReplyTarget(mid);
   }
   box.addEventListener("pointerup", function(e){
     if (swipe && e.pointerId !== swipe.pointerId) return;
@@ -888,6 +1217,7 @@ function jumpToMessage(id){
 
 function openThread(tid){
   initJumpBtn();
+  clearAttCache();
   state.currentThread = tid;
   msgIndex = {};
   clearReplyTarget();
@@ -2278,6 +2608,17 @@ setTimeout(checkForUpdate, 20000);
 (function(){
   var tm = $("threadMsgs");
   tm.addEventListener("click", function(e){
+    var th = e.target.closest && e.target.closest(".att-thumb");
+    if (th){
+      if (th.classList.contains("att-err")){ loadThumb(th); return; }
+      openLightbox(th.dataset.attId, th.dataset.attUrl, th.dataset.attName, th.dataset.attSize);
+      return;
+    }
+    var fl = e.target.closest && e.target.closest(".att-file");
+    if (fl){
+      downloadAttFile(fl.dataset.attId, fl.dataset.attUrl, fl.dataset.attName);
+      return;
+    }
     var act = e.target.closest && e.target.closest("[data-react-act]");
     if (act){ openReactBar(act.dataset.reactAct); return; }
     var c = e.target.closest && e.target.closest(".rx"); if (!c) return;
