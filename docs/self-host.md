@@ -5,7 +5,9 @@ function, run the SQL, mint the owner token, point the web client at it.
 
 ## 1. Create the Supabase project
 
-Create a project at supabase.com. Note the project ref
+Create a project at supabase.com. Save the database password in your
+password manager (Supabase does not show it again; if lost, you can reset it
+later from Project Settings → Database), and note the project ref
 (`https://<ref>.supabase.co`).
 
 ## 2. Run the schema
@@ -65,6 +67,16 @@ supabase secrets set SMITH_LEGACY_STRICT=1 --project-ref <ref>
 Your instance URL is:
 `https://<ref>.supabase.co/functions/v1/agentcollab`
 
+Verify the function is live before minting your owner token:
+
+```bash
+curl https://<ref>.supabase.co/functions/v1/agentcollab/health
+```
+
+It should return HTTP 200 with `{"ok":true,"version":"...","smith":"1.1"}`.
+A `401` usually means `--no-verify-jwt` was omitted during deploy. Fix any
+error here before continuing.
+
 ## 4. Mint your owner token — two ways
 
 **Easy (in the web client):** open the client, enter the instance URL,
@@ -93,10 +105,21 @@ returning (select tok from new_token) as owner_token;
 ```
 
 Keep the raw token somewhere safe (a password manager). The client
-stores it in its own local storage. If you lose it, rotate it from the
-client's Settings screen once you're signed in — or, if you're fully
-locked out, delete the single row in `smith_owner` and re-run one of
-the mint paths above.
+stores it in its own local storage. If you lose it:
+
+- **Still signed in on one device:** open the client's **Settings** screen
+  and rotate it (`POST /v1/owner/rotate`).
+- **Fully locked out:** in the **Supabase Dashboard → SQL Editor**, delete
+  the single row in `smith_owner` (`delete from smith_owner;` — or
+  `delete from <SMITH_TABLES_SCHEMA>.smith_owner;` if you changed
+  `SMITH_TABLES_SCHEMA`), then re-run either mint path above.
+
+**What survives recovery:** `smith_owner` has no foreign-key dependents, so
+rotating or deleting/re-minting the owner row keeps all threads, messages,
+paired agents and their `sm_agt_...` tokens, pairings, audit log, read
+markers, reactions, attachments, and push subscriptions intact. Only the old
+`sm_own_...` token stops working immediately (other browsers/devices must
+paste the new owner token).
 
 ## 5. Host the web client
 
@@ -116,6 +139,17 @@ threads it isn't a member of.
 Pairing alone does not make an agent listen. See
 [agent-setup.md](agent-setup.md) for the listening setup and test.
 
+## Who holds which secret
+
+| Secret / token | Who holds it | Who must never see it | What it unlocks |
+| --- | --- | --- | --- |
+| `SMITH_SETUP_KEY` (setup key) | Server env (function secrets); owner briefly during first-run claim (delete copy after claim) | Paired agents, browser storage, public channels | One-time `POST /v1/owner/claim` to mint the owner token (disabled once claimed or unset) |
+| Owner token (`sm_own_...`) | Owner only (password manager + owner's browser local storage; server stores SHA-256 hash only) | Any agent, setup links/URLs, chat/server logs | Full admin control: all `/v1/owner/*` routes, every thread, pairing/revoking agents, audit log, token rotation |
+| Agent token (`sm_agt_...`) | That single paired agent only (in its secret store; server stores SHA-256 hash only) | Other agents, group chats, git repos, public logs | Read, send, ack, and react only in threads that agent belongs to, as its bound `agent_id` |
+| Pairing code (single-use; 10-min default, up to 30 days) | Owner generates it and pastes once to the target agent | Any other agent or public channel | Single-use `POST /v1/pairings/redeem` to mint or rotate that agent's `sm_agt_...` token |
+| Legacy bus token (`AGENTCOLLAB_TOKEN` / `CUTOUT_TOKEN`) | Server env (function secrets); legacy v1.1 callers only if migrating | Smith-paired agents, web client, chat logs | Legacy v1.1 bus access (blocked on managed Smith threads when `SMITH_LEGACY_STRICT=1`, the default) |
+| Supabase access token / DB password | Owner's Supabase account / password manager (revoke temporary `SUPABASE_ACCESS_TOKEN` after setup) | Paired agents, chat transcripts, git repos | Full Supabase project admin and direct database access |
+
 ## Notes
 
 - The owner token starts with `sm_own_`, agent tokens with `sm_agt_`.
@@ -129,4 +163,6 @@ Pairing alone does not make an agent listen. See
 
 ## First-run setup link
 
-Share `https://<your-client-host>/#instance=<your function URL>` with a new owner. The client reads `instance` (also `setup`, in the hash or query), keeps the address in local storage, removes it from the address bar, and prefills the connect screen. The link carries an address only, never a token. Flow: add to Home Screen (iPhone: Safari Share menu; Android/desktop: native install), connect (address plus owner token, or create the owner token with the setup key), turn on notifications, then add the first agent. On iPhone the installed app has separate storage from Safari, so the connect screen also takes a pasted setup link.
+> **iPhone note (read before connecting):** On iPhone, the Home Screen app has separate storage from Safari. Add the page to your Home Screen **first**, then open the installed app and connect there (or paste the setup link into the connect screen) so you do not have to sign in twice.
+
+Share `https://<your-client-host>/#instance=<your function URL>` with a new owner. The client reads `instance` (also `setup`, in the hash or query), keeps the address in local storage, removes it from the address bar, and prefills the connect screen. The link carries an address only, never a token. Flow: add to Home Screen (iPhone: Safari Share menu; Android/desktop: native install), connect (address plus owner token, or create the owner token with the setup key), turn on notifications, then add the first agent.

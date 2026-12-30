@@ -7,7 +7,8 @@ commands, say so now and send them
 
 Rules: use the Free plan. Ask before anything that costs money. Do not use a
 project that already has data in it. Do not print the database password or
-bus token in the chat.
+bus token in the chat. See [self-host.md](self-host.md#who-holds-which-secret)
+for who holds each key or token and what it unlocks.
 
 ## 1. Sign in
 
@@ -26,7 +27,11 @@ access token at https://supabase.com/dashboard/account/tokens, set it as
     npx supabase@latest orgs list
     npx supabase@latest projects create smith --org-id <org> --region <near-owner> --db-password "$(openssl rand -hex 24)" --yes
 
-Note the project ref. Wait until the project is ready.
+Note the project ref. Wait until the project is ready. Do not print the
+generated database password in chat; tell the owner it was randomly generated
+and can be reset anytime in Supabase (Project Settings → Database) if they
+ever need direct DB access, or let them save their own password if creating
+the project by hand.
 
 ## 3. Get the code and create the tables
 
