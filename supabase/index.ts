@@ -45,7 +45,10 @@ const RECEIPT_STATUSES = [
 // Keep a response budget for database operations and network transit after the hold.
 const MAX_HOLD_SECONDS = 10;
 const HOLD_MARGIN_MS = 2000;
-const QUERY_TIMEOUT_MS = 1500;
+// Longer than connect_timeout (2s), so a query on a cold pool can finish connecting first.
+const QUERY_TIMEOUT_MS = 3500;
+// A pool this new is still connecting; replacing it again only restarts the cold start.
+const RECYCLE_COOLDOWN_MS = 5000;
 // Route through the Supavisor transaction pooler: the direct connection's
 // slots are limited and shared with the app's other traffic. Host overridable
 // via POOLER_HOST (public hostname, not a secret).
@@ -66,6 +69,7 @@ const DB_OPTIONS = {
   idle_timeout: 20
 };
 let sql = postgres(poolerUrl(DB_URL), DB_OPTIONS);
+let poolStartedAt = -Infinity; // the first pool may be recycled; replacements get the cooldown
 // Option A (deploy-compat): the bus-table schema is selectable. Default
 // "cutout" (self-host); set SMITH_SCHEMA=agentcollab for the live deploy.
 // Smith-owned tables live in a second selectable schema so a shared or
@@ -95,11 +99,13 @@ if (SCHEMA === "agentcollab" && !Deno.env.get("AGENTCOLLAB_TOKEN")) {
 }
 console.log(`smith schema=${SCHEMA} tables_schema=${TABLES_SCHEMA} token=${Deno.env.get("AGENTCOLLAB_TOKEN") ? "agentcollab" : "cutout"}`);
 function recycleDb(client) {
-  if (sql !== client) return;
+  if (sql !== client || Date.now() - poolStartedAt < RECYCLE_COOLDOWN_MS) return;
+  poolStartedAt = Date.now();
   sql = postgres(poolerUrl(DB_URL), DB_OPTIONS);
-  // Destroy suspect connections rather than waiting for a hung PostgreSQL socket.
+  // Give other in-flight queries time to finish, then destroy what is left
+  // (a hung PostgreSQL socket never finishes on its own).
   client.end({
-    timeout: 0
+    timeout: 5
   }).catch((e)=>console.error("db recycle failed", e));
 }
 async function timedQuery(query, label, timeoutMs = QUERY_TIMEOUT_MS) {
@@ -122,7 +128,7 @@ async function timedQuery(query, label, timeoutMs = QUERY_TIMEOUT_MS) {
   }
 }
 // SPEC: purge runs at startup (cold start here) and at least daily (pg_cron job).
-const startupPurge = timedQuery(sql`select ${T("purge")}(${RETENTION_DAYS})`, "startup_purge", 2000).catch((e)=>console.error("startup purge failed", e));
+const startupPurge = timedQuery(sql`select ${T("purge")}(${RETENTION_DAYS})`, "startup_purge", QUERY_TIMEOUT_MS).catch((e)=>console.error("startup purge failed", e));
 // Attachments (v37): self-initializing storage. The table is created if
 // missing at cold start (fully idempotent), so no separate DDL step is
 // needed on deploy — the function brings its own table.
