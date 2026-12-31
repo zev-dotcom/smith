@@ -298,7 +298,7 @@ function agentPlat(agentId){
 }
 /* Registered = paired through Smith (has its own token). Legacy bus ids carried over
    from a pre-Smith bus have no Smith identity and are never offered to the user. */
-var SMITH_BUILD = "2026-12-30.6";
+var SMITH_BUILD = "2026-12-30.7";
 // Registered = holds a Smith token. (legacy_unverified stays true on seeded rows even after pairing.)
 function isRegistered(a){ return !!a.has_token && !a.revoked_at; }
 function indexAgents(list){
@@ -499,9 +499,10 @@ function renderThreadHeader(t){
     : avatarHtml(ms[0] || {display_name: t.name}));
   hydrateAvatars($("threadAvatar"));
   var others = ms.filter(function(m){ return m.agent_id !== "owner"; });
-  $("composerInput").placeholder = others.length === 1
+  composerHint = others.length === 1
     ? "Message " + (others[0].display_name || others[0].agent_id) + "…"
     : "Message " + (t.name || "thread") + "…";
+  fitPlaceholder();
 }
 /* Per-message time: short clock under every bubble; tap the bubble for the full date and seconds. */
 function fmtFull(iso){
@@ -1258,6 +1259,8 @@ function openThread(tid){
   box.innerHTML = "";
   box.dataset.lastday = "";
   showScreen("thread");
+  fitPlaceholder();   // both need the composer on screen to measure it
+  growComposer();
   var readMap = loadRead();
   var lastReadId = readMap[tid] || null;
   api("GET", "/v1/owner/feed?thread_id=" + encodeURIComponent(tid) + "&limit=100&latest=1")
@@ -1504,7 +1507,22 @@ function pickMention(i){
 
 /* ---------- composer ---------- */
 var draftKey = null;
-function growComposer(){ var i = $("composerInput"); i.style.height = "auto"; i.style.height = Math.min(128, i.scrollHeight) + "px"; }
+function growComposer(){
+  var i = $("composerInput"); i.style.height = "auto";
+  var h = i.scrollHeight;   // 0 while the chat screen is hidden: leave the height to CSS then
+  i.style.height = h ? Math.min(128, h) + "px" : "";
+}
+/* The hint must stay on one line: name the chat only when the whole name fits, with room to spare. */
+var composerHint = "Message…";
+function fitPlaceholder(){
+  var i = $("composerInput");
+  if (!i.clientWidth){ i.placeholder = "Message…"; return; }
+  var cs = getComputedStyle(i), ctx = document.createElement("canvas").getContext("2d");
+  ctx.font = cs.fontStyle + " " + cs.fontWeight + " " + cs.fontSize + " " + cs.fontFamily;
+  var room = i.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+  i.placeholder = ctx.measureText(composerHint).width * 1.1 <= room ? composerHint : "Message…";
+}
+window.addEventListener("resize", function(){ fitPlaceholder(); growComposer(); });
 /* Optimistic send: the bubble shows at once as "Sending…", the POST runs in the background and the
    server's id replaces the temporary one. A failed send stays on screen with a tap-to-retry that reuses
    the same idempotency key, so a retry (or a double tap) can never post twice. */
