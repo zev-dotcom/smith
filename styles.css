@@ -551,7 +551,7 @@ button,[role="button"],.trow,.reactbtn,.cbtn,.sendbtn,.iconbtn,.backbtn,.att-thu
 .replyx:active:not(:disabled){transform:scale(0.97)}
 .trow:active{background:var(--bg2)}
 @media (pointer:coarse){
-  input,textarea,select,.search input,.cfield input,.cfield textarea{font-size:16px}
+  input,textarea,select,.search input,.cfield input,.cfield textarea,.field input,.field select,.setup-card .field input{font-size:16px}
 }
 @media (hover:hover) and (pointer:fine){
   .iconbtn:hover{background:var(--pill-bg);color:var(--ink)}
@@ -577,3 +577,5 @@ button,[role="button"],.trow,.reactbtn,.cbtn,.sendbtn,.iconbtn,.backbtn,.att-thu
   .olderbtn:active:not(:disabled),.lb-btn:active:not(:disabled),.jumpbottom:active:not(:disabled),
   .replyx:active:not(:disabled){transform:none}
 }
+/* A long chat name must not wrap the composer hint. */
+#composerInput::placeholder{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
