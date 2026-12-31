@@ -137,7 +137,9 @@ const startupAttachmentDDL = (async ()=>{
     const tbl = `${TABLES_SCHEMA}.smith_attachments`;
     const ready = await timedQuery(sql`select 1 from pg_class c where c.oid = to_regclass(${tbl}) and c.relrowsecurity
       and to_regclass(${TABLES_SCHEMA + ".smith_attachments_thread_idx"}) is not null
-      and to_regclass(${TABLES_SCHEMA + ".smith_attachments_created_idx"}) is not null`, "attachment_ddl_check");
+      and to_regclass(${TABLES_SCHEMA + ".smith_attachments_created_idx"}) is not null
+      and not exists (select 1 from aclexplode(c.relacl) a join pg_roles r on r.oid = a.grantee
+        where r.rolname in ('anon', 'authenticated'))`, "attachment_ddl_check");
     if (ready.length) return;
     await timedQuery(sql`create schema if not exists ${sql.unsafe(TABLES_SCHEMA)}`, "attachment_ddl_schema", 5000);
     await timedQuery(sql`
@@ -197,7 +199,7 @@ let housekeeping: Promise<unknown> | null = null;
 function startHousekeeping() {
   if (housekeeping) return;
   housekeeping = (async ()=>{
-    await timedQuery(sql`select ${T("purge")}(${RETENTION_DAYS})`, "startup_purge").catch((e)=>console.error("startup purge failed", e));
+    await timedQuery(sql`select ${T("purge")}(${RETENTION_DAYS})`, "startup_purge", 15000).catch((e)=>console.error("startup purge failed", e));
     await startupAttachmentDDL;
     await runAttachmentSweep();
   })();
