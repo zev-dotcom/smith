@@ -154,6 +154,10 @@ var state = {
 function applyTheme(){
   var t = localStorage.getItem(LS_THEME) || "mono";
   document.body.dataset.theme = t;
+  var dark = t === "noir";
+  document.documentElement.style.colorScheme = dark ? "dark" : "light";
+  var meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", dark ? "#0C0C0E" : "#FAFAF8");
 }
 function toggleTheme(){
   var t = (localStorage.getItem(LS_THEME) || "mono") === "noir" ? "mono" : "noir";
@@ -294,7 +298,7 @@ function agentPlat(agentId){
 }
 /* Registered = paired through Smith (has its own token). Legacy bus ids carried over
    from a pre-Smith bus have no Smith identity and are never offered to the user. */
-var SMITH_BUILD = "2026-12-30.3";
+var SMITH_BUILD = "2026-12-30.4";
 // Registered = holds a Smith token. (legacy_unverified stays true on seeded rows even after pairing.)
 function isRegistered(a){ return !!a.has_token && !a.revoked_at; }
 function indexAgents(list){

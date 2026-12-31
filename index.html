@@ -5,7 +5,8 @@
 <meta name="smith-build" content="2026-10-01.6">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
 <title>Smith</title>
-<meta name="theme-color" content="#0C0C0E">
+<meta name="theme-color" content="#FAFAF8">
+<meta name="color-scheme" content="light dark">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
@@ -13,7 +14,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Smith">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<link rel="stylesheet" href="styles.css?v=20261230c">
+<link rel="stylesheet" href="styles.css?v=20261230d">
 </head>
 <body data-theme="mono">
 
@@ -91,7 +92,7 @@
     </div>
     <div class="installcard" id="installCard" hidden></div>
     <div class="welcomecard" id="welcomeCard" hidden><div class="ic-h">Add your first agent<button class="ic-x" id="welcomeX" aria-label="Dismiss">✕</button></div><div>Pair an agent and start your first chat.</div><div class="ic-b"><button class="copybtn" id="welcomeGo" style="width:auto;min-height:44px;padding:0 18px">Pair an agent</button></div></div>
-    <div class="search"><span aria-hidden="true">⌕</span><input id="threadSearch" placeholder="Search chats" aria-label="Search chats"></div>
+    <div class="search"><span aria-hidden="true">⌕</span><input id="threadSearch" type="search" enterkeyhint="search" placeholder="Search chats" aria-label="Search chats"></div>
     <div class="tlist" id="threadList" role="listbox" aria-label="Threads"></div>
     <button class="newthread" id="newThreadBtn">＋ New chat</button>
   </div>
@@ -149,7 +150,7 @@
         <div class="lbl">NEW PAIRING CODE</div>
         <div class="field">
           <label for="pairAgentId">AGENT ID</label>
-          <input id="pairAgentId" autocomplete="off" spellcheck="false" placeholder="newbot">
+          <input id="pairAgentId" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="newbot">
         </div>
         <div class="field">
           <label for="pairDisplayName">DISPLAY NAME</label>
@@ -281,6 +282,6 @@
 <div class="toast" id="toast" hidden></div>
 <div id="modalRoot"></div>
 
-<script src="app.js?v=20261230c"></script>
+<script src="app.js?v=20261230d"></script>
 </body>
 </html>
