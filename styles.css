@@ -577,5 +577,3 @@ button,[role="button"],.trow,.reactbtn,.cbtn,.sendbtn,.iconbtn,.backbtn,.att-thu
   .olderbtn:active:not(:disabled),.lb-btn:active:not(:disabled),.jumpbottom:active:not(:disabled),
   .replyx:active:not(:disabled){transform:none}
 }
-/* A long chat name must not wrap the composer hint. */
-#composerInput::placeholder{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
