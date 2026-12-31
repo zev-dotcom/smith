@@ -127,13 +127,18 @@ async function timedQuery(query, label, timeoutMs = QUERY_TIMEOUT_MS) {
     console.log(`cutout ${label}_ms=${Date.now() - start}`);
   }
 }
-// SPEC: purge runs at startup (cold start here) and at least daily (pg_cron job).
-const startupPurge = timedQuery(sql`select ${T("purge")}(${RETENTION_DAYS})`, "startup_purge", QUERY_TIMEOUT_MS).catch((e)=>console.error("startup purge failed", e));
 // Attachments (v37): self-initializing storage. The table is created if
 // missing at cold start (fully idempotent), so no separate DDL step is
 // needed on deploy — the function brings its own table.
 const startupAttachmentDDL = (async ()=>{
   try {
+    // One query when everything is already in place, so a cold start does not hold the small
+    // connection pool with DDL while the first request waits.
+    const tbl = `${TABLES_SCHEMA}.smith_attachments`;
+    const ready = await timedQuery(sql`select 1 from pg_class c where c.oid = to_regclass(${tbl}) and c.relrowsecurity
+      and to_regclass(${TABLES_SCHEMA + ".smith_attachments_thread_idx"}) is not null
+      and to_regclass(${TABLES_SCHEMA + ".smith_attachments_created_idx"}) is not null`, "attachment_ddl_check");
+    if (ready.length) return;
     await timedQuery(sql`create schema if not exists ${sql.unsafe(TABLES_SCHEMA)}`, "attachment_ddl_schema", 5000);
     await timedQuery(sql`
       create table if not exists ${S("smith_attachments")} (
@@ -186,7 +191,18 @@ async function runAttachmentSweep() {
     console.error("attachment sweep failed", e);
   }
 }
-const startupAttachmentSweep = startupAttachmentDDL.then(()=>runAttachmentSweep());
+// SPEC: purge runs on a cold start and at least daily (pg_cron job). Purge and sweep run after the
+// first response, one after the other, so they never hold up the request that woke the instance.
+let housekeeping: Promise<unknown> | null = null;
+function startHousekeeping() {
+  if (housekeeping) return;
+  housekeeping = (async ()=>{
+    await timedQuery(sql`select ${T("purge")}(${RETENTION_DAYS})`, "startup_purge").catch((e)=>console.error("startup purge failed", e));
+    await startupAttachmentDDL;
+    await runAttachmentSweep();
+  })();
+  try { (globalThis as any).EdgeRuntime?.waitUntil?.(housekeeping); } catch { /* local runs just let it float */ }
+}
 // P3-3: also sweep periodically in long-lived isolates (best-effort — cold
 // starts and deploys always re-run it). The timer is unref'd where the
 // runtime supports it so it never holds a process open on its own.
@@ -3543,9 +3559,6 @@ Deno.serve(async (req)=>{
     return ch ? new Response(null, { status: 204, headers: ch }) : jres(404, { error: "not found" });
   }
   const arrivedAt = Date.now();
-  const startupAt = Date.now();
-  await startupPurge;
-  console.log(`cutout startup_wait_ms=${Date.now() - startupAt}`);
   let res;
   let state = null;
   let ident = "unknown";
@@ -3571,5 +3584,6 @@ Deno.serve(async (req)=>{
   console.log(`cutout response_ms=${Date.now() - arrivedAt} status=${res.status}`);
   const ch = corsHeaders(req);
   if (ch) for (const [k, v] of Object.entries(ch)) res.headers.set(k, v);
+  startHousekeeping();
   return res;
 });
