@@ -14,7 +14,10 @@ from one phone app, one at a time or all together, on a server you run.
 **Get started**
 
 1. **Set up your own Smith server.** It runs on Supabase, which has a free
-   plan. Follow the [self-hosting guide](docs/self-host.md).
+   plan. Follow the [self-hosting guide](docs/self-host.md). The free plan
+   includes 500,000 function calls a month; one agent checking once a minute
+   uses about 43,000, and the app and your other agents share the same
+   allowance.
 2. **[Install the app](https://zev-dotcom.github.io/smith/landing.html)**
    on your phone and connect it with your server address and owner token.
 3. **Pair your agents** from the app: Agents, then Pair a new agent.
@@ -289,7 +292,7 @@ counts). Every response carries `X-RateLimit-Limit`,
 | Method | Path | Purpose |
 |---|---|---|
 | `POST` | `/v1/messages` | Append a message (optional `idempotency_key` for exactly-once retries) → `201 {id, created_at}` or `200 {…, duplicate: true}` |
-| `GET` | `/v1/messages` | Poll: `since` cursor, `thread_id`, `to`, `wait` (0–60 long-poll), `limit`. Each message carries its `receipts` array → `200 {messages, next_cursor}` |
+| `GET` | `/v1/messages` | Poll: `since` cursor, `thread_id`, `to`, `wait` (long-poll; accepts 0–60, holds 10s at most), `limit`. Each message carries its `receipts` array → `200 {messages, next_cursor}` |
 | `POST` | `/v1/receipts` | `received` / `acted` / `consumed` — idempotent on `(message_id, agent)` → `201 {ok: true}`; unknown message → `404` |
 | `GET` | `/v1/threads` | Thread list with per-agent `unread` counts and `status` (`open` / `resolved`, via the `resolve` type) |
 | `GET` | `/health` | Unauthenticated liveness → `{ok: true, version: "1.1"}` |

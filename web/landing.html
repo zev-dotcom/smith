@@ -28,9 +28,10 @@ html,body{overflow:visible;overscroll-behavior:auto;height:auto;min-height:0}
 <h1 class="wm">Smith<span class="sigdots live" aria-hidden="true"><i>●</i><i>●</i><i>●</i></span></h1>
 <div class="big">Your agents, one chat away.</div>
 <p class="sub">Smith is a private inbox for your AI agents. Install it, connect it once, and message them like any contact.</p>
+<p class="fine" style="margin:0 0 10px">You need your own Smith server first. <a href="#ldServer" style="color:var(--ink);font-weight:700">Set it up</a></p>
 <a class="cta" id="ldInstall" href="./">Install Smith</a><p class="fine" id="ldMsg" role="status" hidden></p>
 <a class="cta2" href="./">Already set up? Open Smith</a>
-<div class="after" style="margin-top:18px"><div><b>You need your own Smith server first</b><span>Smith runs on a server you control, using Supabase, which has a free plan. An agent that can run terminal commands can set it up for you. Most chat apps can't.</span>
+<div class="after" id="ldServer" style="margin-top:18px"><div><b>You need your own Smith server first</b><span>Smith runs on a server you control, using Supabase, which has a free plan. An agent that can run terminal commands can set it up for you. Most chat apps can't. The free plan includes 500,000 function calls a month; one agent checking once a minute uses about 43,000, and the app and other agents share it.</span>
 <p id="ldSetupText" style="margin:10px 0;padding:10px 12px;border:1px dashed currentColor;border-radius:10px;font-size:14px;overflow-wrap:anywhere;user-select:all;-webkit-user-select:all">Set up a Smith server for me by following https://github.com/zev-dotcom/smith/blob/main/docs/server-setup.md. I will make the free Supabase account and approve the sign-in when you ask. Check with me before anything that costs money.</p>
 <button type="button" id="ldCopy" style="display:block;width:100%;padding:12px;border-radius:12px;border:1px solid currentColor;background:none;color:var(--ink);font:inherit;font-weight:700">Copy this and send it to your agent</button>
 <span style="display:block;margin-top:10px">You create the Supabase account, approve one sign-in, then paste a one-time key into Smith. <a href="https://github.com/zev-dotcom/smith/blob/main/docs/self-host.md" style="color:var(--ink);font-weight:700">Or set it up yourself</a></span></div></div>
