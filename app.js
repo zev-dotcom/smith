@@ -298,7 +298,7 @@ function agentPlat(agentId){
 }
 /* Registered = paired through Smith (has its own token). Legacy bus ids carried over
    from a pre-Smith bus have no Smith identity and are never offered to the user. */
-var SMITH_BUILD = "2026-12-30.5";
+var SMITH_BUILD = "2026-12-30.6";
 // Registered = holds a Smith token. (legacy_unverified stays true on seeded rows even after pairing.)
 function isRegistered(a){ return !!a.has_token && !a.revoked_at; }
 function indexAgents(list){
@@ -1244,12 +1244,11 @@ function jumpToMessage(id){
 function openThread(tid){
   initJumpBtn();
   clearAttCache();
-  clearStagedAtts();
   state.currentThread = tid;
+  swapDraft(tid);
   syncComposerLock();
   msgIndex = {};
   clearReplyTarget();
-  if (heldUploads[tid]){ var held = heldUploads[tid]; delete heldUploads[tid]; held.replyToId = undefined; restoreUnsent(held); }
   state.feedCursor = null;
   stopThreadPoll();
   var t = state.threadById[tid];
@@ -1605,7 +1604,8 @@ function resumeOutbox(tid){
 var stagedAtts = [];
 var stagedNextId = 1;
 var uploadingTids = {};   // chats with a photo upload in flight; only their composer is locked
-var heldUploads = {};     // tid -> a photo message whose upload failed while another chat was open
+var drafts = {};          // tid -> unsent text, mentions and photos of a chat whose composer is put away
+var composerTid = null;   // the chat whose unsent message is in the composer right now
 function uploadingHere(){ return !!uploadingTids[state.currentThread]; }
 var ATT_UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
 var ATT_RAW_MAX_BYTES = 30 * 1024 * 1024;
@@ -1621,6 +1621,17 @@ function syncComposerLock(){
 function setComposerUploadBusy(tid, busy){
   if (busy) uploadingTids[tid] = true; else delete uploadingTids[tid];
   syncComposerLock();
+}
+/* One composer serves every chat: put its contents away when another chat opens, and bring that chat's back. */
+function swapDraft(tid){
+  if (tid === composerTid) return;
+  var input = $("composerInput");
+  if (composerTid && (input.value || stagedAtts.length)) drafts[composerTid] = { text: input.value, picks: mentionPicks, atts: stagedAtts };
+  var d = drafts[tid] || { text: "", picks: {}, atts: [] };
+  delete drafts[tid];
+  composerTid = tid;
+  input.value = d.text; mentionPicks = d.picks; stagedAtts = d.atts; draftKey = null;
+  closeMentionPop(); growComposer(); renderAttTray();
 }
 function clearStagedAtts(){
   stagedAtts.forEach(function(it){
@@ -1850,15 +1861,20 @@ async function rollbackUploadedAttachments(list){
   });
   await Promise.all(jobs);
 }
-/* Put a photo message back into the composer after its upload failed. */
-function restoreUnsent(h){
-  var input = $("composerInput");
+/* Put a photo message back after its upload failed: into the composer if it still holds that chat, else into the chat's draft. */
+function restoreUnsent(tid, h){
+  var here = composerTid === tid, input = $("composerInput");
+  var d = here ? { text: input.value, picks: mentionPicks, atts: stagedAtts }
+    : drafts[tid] || { text: "", picks: {}, atts: [] };
   // Keep anything already typed; the unsent text goes in front of it.
-  if (h.text){ input.value = input.value ? h.text + "\n" + input.value : h.text; Object.assign(mentionPicks, h.picks); draftKey = null; growComposer(); }
+  if (h.text) d.text = d.text ? h.text + "\n" + d.text : h.text;
+  Object.assign(d.picks, h.picks);
   h.batch.forEach(function(it){ it.previewUrl = URL.createObjectURL(it.blob); });
-  stagedAtts = h.batch.concat(stagedAtts).slice(0, ATT_MAX_RENDER);
-  renderAttTray();
-  if (h.replyToId) setReplyTarget(h.replyToId);
+  d.atts = h.batch.concat(d.atts).slice(0, ATT_MAX_RENDER);
+  if (!here){ drafts[tid] = d; return; }
+  input.value = d.text; stagedAtts = d.atts; draftKey = null;
+  growComposer(); renderAttTray();
+  if (h.replyToId && state.currentThread === tid) setReplyTarget(h.replyToId);
 }
 async function sendMessage(){
   if (uploadingHere()) return;
@@ -1889,8 +1905,9 @@ async function sendMessage(){
       rollbackUploadedAttachments(uploaded);
       var held = { text: text, picks: picks, batch: batch, replyToId: replyToId };
       var why = err && err.message ? err.message : "Could not upload image.";
-      if (state.currentThread === tid){ restoreUnsent(held); toast(why); }
-      else { heldUploads[tid] = held; toast("Photo not sent to " + (t && t.name || "the other chat") + ". Open it to try again."); }
+      restoreUnsent(tid, held);
+      if (state.currentThread === tid) toast(why);
+      else toast("Photo not sent to " + (t && t.name || "the other chat") + ". Open it to try again.");
       return;
     }
     setComposerUploadBusy(tid, false);
@@ -2355,6 +2372,7 @@ function changeInstance(){
     "You'll go back to the setup screen.</p>",
     "Forget & change", function(){
       clearCfg();
+      drafts = {}; composerTid = null; $("composerInput").value = ""; mentionPicks = {}; clearStagedAtts();
       boot();
     });
 }
