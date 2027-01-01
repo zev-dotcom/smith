@@ -298,7 +298,7 @@ function agentPlat(agentId){
 }
 /* Registered = paired through Smith (has its own token). Legacy bus ids carried over
    from a pre-Smith bus have no Smith identity and are never offered to the user. */
-var SMITH_BUILD = "2027-01-01.3";
+var SMITH_BUILD = "2027-01-01.4";
 // Registered = holds a Smith token. (legacy_unverified stays true on seeded rows even after pairing.)
 function isRegistered(a){ return !!a.has_token && !a.revoked_at; }
 function indexAgents(list){
@@ -1800,7 +1800,9 @@ function refreshAudioProcessor(){
       };
       if (!("audio_processor" in h)) return done("unsupported");
       if (!proc) return done("none");
-      return api("GET", "/v1/owner/agents").then(function(list){
+      // The list has no timeout of its own: give up after 8s so the next tap can try again.
+      var slow = new Promise(function(_, no){ setTimeout(function(){ no(new Error("agents")); }, 8000); });
+      return Promise.race([api("GET", "/v1/owner/agents"), slow]).then(function(list){
         var ok = (list && list.agents || []).some(function(a){ return a.agent_id === proc && !a.revoked_at && a.has_token; });
         done(ok ? "ready" : "missing");
       });
@@ -1824,7 +1826,7 @@ function audioDisclosureText(){
       : "Transcribed by @" + proc + ".";
     return how + " The owner and everyone in this chat, people and agents, can read the transcript. Deleting the note removes both from Smith, but agents may keep what they already read.";
   }
-  if (avail === "ready") return "@" + proc + " isn\u2019t in this chat, so this note won\u2019t be transcribed. Add @" + proc + " to the chat to get transcripts.";
+  if (avail === "ready") return "@" + proc + " isn\u2019t in this chat, so this note won\u2019t be transcribed. People in this chat can play it; agents can\u2019t. Add @" + proc + " to the chat to get transcripts.";
   return "Transcription is off. People in this chat can play this note; agents can\u2019t.";
 }
 function renderAttTray(){
@@ -3158,7 +3160,7 @@ $("mentionBtn").addEventListener("click", function(){
           ? "On iPhone or iPad: open Settings, then Apps, then Safari, then Microphone, and choose Ask or Allow. Then close Smith and open it again."
           : /Android/.test(ua)
             ? (allowedHere
-              ? "Chrome allows Smith, but your phone is not letting Chrome use the microphone. Open phone Settings, Apps, Chrome, Permissions, Microphone, and allow it."
+              ? "Chrome allows Smith, so your phone is likely blocking Chrome. Open phone Settings, Apps, Chrome, Permissions, Microphone, and allow it."
               : "On Android, Chrome controls the microphone, so it won\u2019t be listed under Smith\u2019s app permissions. Open Chrome, tap the three dots, then Settings, Site settings, Microphone. Make sure the switch at the top is on, and if " + location.hostname + " is listed as blocked, allow it. Then check phone Settings, Apps, Chrome, Permissions, Microphone.")
             : "In your browser, click the icon at the left of the address bar, set Microphone to Allow, then reload this page.";
         micSheet("Microphone is not allowed", ["Smith can\u2019t record because the microphone is blocked or the request was declined.", how].concat(why ? ["Details: " + why] : []), ["Try again", function(){ beginRecording(state.currentThread); }]);
