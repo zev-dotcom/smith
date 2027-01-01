@@ -3491,23 +3491,23 @@ async function ownerListPeople(auth: any) {
   const denied = requireOwner(auth);
   if (denied) return denied;
   const nowMs = Date.now();
-  const [pRows, mRows, sRows, iRows, settings] = await Promise.all([
-    timedQuery(sql`
+  // One query at a time: concurrent queries on the small pooled connection set hang on the
+  // transaction pooler and time out.
+  const pRows = await timedQuery(sql`
       select person_id, display_name, created_at, expires_at, wake_enabled, removed_at
-      from ${S("smith_people")} order by created_at desc`, "people_list_people"),
-    timedQuery(sql`
+      from ${S("smith_people")} order by created_at desc`, "people_list_people");
+  const mRows = await timedQuery(sql`
       select thread_id, person_id, role, joined_at
-      from ${S("smith_thread_people")} where removed_at is null order by joined_at asc`, "people_list_memberships"),
-    timedQuery(sql`
+      from ${S("smith_thread_people")} where removed_at is null order by joined_at asc`, "people_list_memberships");
+  const sRows = await timedQuery(sql`
       select session_id, person_id, device_label, created_at, last_seen_at, expires_at
-      from ${S("smith_person_sessions")} where revoked_at is null and expires_at > now() order by last_seen_at desc`, "people_list_sessions"),
-    timedQuery(sql`
+      from ${S("smith_person_sessions")} where revoked_at is null and expires_at > now() order by last_seen_at desc`, "people_list_sessions");
+  const iRows = await timedQuery(sql`
       select invite_id, invite_kind, target_person_id, thread_ids, display_name, role, access_term_seconds, invite_expires_at, created_at
       from ${S("smith_person_invites")}
       where redeemed_at is null and revoked_at is null and locked_at is null and invite_expires_at > now()
-      order by created_at desc`, "people_list_invites"),
-    loadPeopleSettings(),
-  ]);
+      order by created_at desc`, "people_list_invites");
+  const settings = await loadPeopleSettings();
   const memByP = new Map<string, any[]>();
   for (const m of mRows) {
     const arr = memByP.get(m.person_id) ?? [];
