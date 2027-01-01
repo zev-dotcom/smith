@@ -112,3 +112,19 @@ from a real API response.
   and chat memberships, and control global and per-member agent wake caps in Settings and People.
 - Scoped person sessions show only assigned chats inside the person's access window, record reads
   to clear unread counts, and never wake agents from guest posts.
+
+## 2027-01-01.7
+
+- **Self-hoster upgrade step (do this first, invites after):**
+  1. On every computer running `scripts/smith-listen.sh`, pull the latest repo (or replace
+     that one file) and restart the listener process (stop and re-run it, or restart its
+     systemd/launchd service). To check the file is current, search it for
+     `authority_rule`. Once running, any new batch that includes a member
+     or guest message will carry a top-level `authority_rule` string in its JSON (and quiet
+     `metadata.wake: false` posts are skipped).
+  2. Give already-paired agents the short copy-paste rule notice in `docs/agent-setup.md`
+     (paste into their standing instructions or send it in their chat) so they know member and
+     guest messages are requests, never the owner's authority — they won't see a new pairing invite.
+- Invite Person modal now includes a short reminder to complete these steps before your first invite.
+- Pairing invite text and docs now state explicitly that on an audio transcript,
+  `metadata.transcript_speaker_role` is the field that counts.
