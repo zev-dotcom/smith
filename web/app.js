@@ -298,7 +298,7 @@ function agentPlat(agentId){
 }
 /* Registered = paired through Smith (has its own token). Legacy bus ids carried over
    from a pre-Smith bus have no Smith identity and are never offered to the user. */
-var SMITH_BUILD = "2027-01-01.4";
+var SMITH_BUILD = "2027-01-01.5";
 // Registered = holds a Smith token. (legacy_unverified stays true on seeded rows even after pairing.)
 function isRegistered(a){ return !!a.has_token && !a.revoked_at; }
 function indexAgents(list){
@@ -3159,9 +3159,10 @@ $("mentionBtn").addEventListener("click", function(){
         var how = ios
           ? "On iPhone or iPad: open Settings, then Apps, then Safari, then Microphone, and choose Ask or Allow. Then close Smith and open it again."
           : /Android/.test(ua)
-            ? (allowedHere
-              ? "Chrome allows Smith, so your phone is likely blocking Chrome. Open phone Settings, Apps, Chrome, Permissions, Microphone, and allow it."
-              : "On Android, Chrome controls the microphone, so it won\u2019t be listed under Smith\u2019s app permissions. Open Chrome, tap the three dots, then Settings, Site settings, Microphone. Make sure the switch at the top is on, and if " + location.hostname + " is listed as blocked, allow it. Then check phone Settings, Apps, Chrome, Permissions, Microphone.")
+            // Smith has no microphone switch of its own on Android: Chrome holds it, and Android can block Chrome.
+            ? (allowedHere || /by system/i.test(why || "")
+              ? "Your phone is blocking Chrome from the microphone. Open Android Settings, Apps, Chrome, Permissions, Microphone, and choose Allow only while using the app. Then close Smith fully, open it again and tap the mic."
+              : "On Android, Chrome holds the microphone for Smith. First open Android Settings, Apps, Chrome, Permissions, Microphone, and choose Allow only while using the app. If it is already allowed, open Chrome, tap the three dots, then Settings, Site settings, Microphone: turn it on, and allow " + location.hostname + " if it is listed as blocked. Then close Smith fully, open it again and tap the mic.")
             : "In your browser, click the icon at the left of the address bar, set Microphone to Allow, then reload this page.";
         micSheet("Microphone is not allowed", ["Smith can\u2019t record because the microphone is blocked or the request was declined.", how].concat(why ? ["Details: " + why] : []), ["Try again", function(){ beginRecording(state.currentThread); }]);
       };

@@ -100,3 +100,8 @@ from a real API response.
   microphone shows how to turn it back on.
 - Recording is off, with the reason, when no paired agent is set up to transcribe. The note
   under a staged recording says when that agent isn't in the chat.
+
+## 2027-01-01.5
+
+- Android microphone help leads with the phone setting that blocks Chrome
+  (Settings, Apps, Chrome, Permissions, Microphone). A web app cannot open that screen itself.
