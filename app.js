@@ -298,7 +298,7 @@ function agentPlat(agentId){
 }
 /* Registered = paired through Smith (has its own token). Legacy bus ids carried over
    from a pre-Smith bus have no Smith identity and are never offered to the user. */
-var SMITH_BUILD = "2026-12-30.7";
+var SMITH_BUILD = "2027-01-01.2";
 // Registered = holds a Smith token. (legacy_unverified stays true on seeded rows even after pairing.)
 function isRegistered(a){ return !!a.has_token && !a.revoked_at; }
 function indexAgents(list){
@@ -634,6 +634,7 @@ function fmtBytes(n){
   return (v / (1024 * 1024)).toFixed(1) + " MB";
 }
 function isImageMime(m){ return /^image\/(png|jpeg|jpg|webp)$/i.test(String(m || "")); }
+function isAudioMime(m){ return /^audio\/(webm|mp4|ogg|mpeg|wav)$/i.test(String(m || "")); }
 function attCacheSet(id, blobUrl){
   if (attCache.has(id)){
     var prev = attCache.get(id);
@@ -668,10 +669,12 @@ function attHtml(msg){
   var raw = msg.metadata && Array.isArray(msg.metadata.attachments) ? msg.metadata.attachments : [];
   if (!raw.length) return "";
   var list = raw.slice(0, ATT_MAX_RENDER);
-  var imgs = [], files = [];
+  var imgs = [], audios = [], files = [];
   list.forEach(function(a){
     if (!a || !attUrlFor(a)) return;
-    if (isImageMime(a.mime)) imgs.push(a); else files.push(a);
+    if (isImageMime(a.mime)) imgs.push(a);
+    else if (isAudioMime(a.mime)) audios.push(a);
+    else files.push(a);
   });
   var out = "";
   if (imgs.length){
@@ -684,6 +687,20 @@ function attHtml(msg){
         '" aria-label="View image ' + esc(nm) + '">' +
         '<img class="att-img" alt="" decoding="async">' +
         '<span class="att-errlabel" aria-hidden="true">Failed to load · Retry</span></button>';
+    }).join("") + "</div>";
+  }
+  if (audios.length){
+    out += '<div class="att-audios">' + audios.map(function(a){
+      var u = attUrlFor(a);
+      var sz = fmtBytes(a.size);
+      var nm = String(a.name || "audio-note");
+      return '<div class="att-audio loading" data-att-id="' + esc(a.attachment_id) +
+        '" data-att-url="' + esc(u) + '" data-att-name="' + esc(nm) + '">' +
+        '<div class="att-audio-meta"><span class="att-audio-name">' + esc(nm) + '</span>' +
+        (sz ? '<span class="att-audio-size">' + esc(sz) + '</span>' : '') + '</div>' +
+        '<audio class="att-audio-el" controls preload="metadata" aria-label="Audio note ' + esc(nm) + '"></audio>' +
+        '<button type="button" class="att-audio-retry" hidden>Failed to load · Retry</button>' +
+        '</div>';
     }).join("") + "</div>";
   }
   if (files.length){
@@ -765,23 +782,51 @@ function loadThumb(btn){
     btn.setAttribute("aria-label", "Failed to load " + nm + ", tap to retry");
   });
 }
+function loadAudio(box){
+  if (!box || box.dataset.loaded === "1") return;
+  var id = box.dataset.attId, url = box.dataset.attUrl;
+  if (!id || !url) return;
+  box.classList.remove("att-err");
+  box.classList.add("loading");
+  var retry = box.querySelector(".att-audio-retry");
+  if (retry) retry.hidden = true;
+  fetchAttBlob(id, url).then(function(bu){
+    if (!box.isConnected) return;
+    var el = box.querySelector(".att-audio-el");
+    if (el) el.src = bu;
+    box.dataset.loaded = "1";
+    box.classList.remove("loading", "att-err");
+  }).catch(function(err){
+    if (!box.isConnected || (err && err.message === "aborted")) return;
+    box.classList.remove("loading");
+    box.classList.add("att-err");
+    if (retry){
+      retry.hidden = false;
+      retry.onclick = function(){ box.dataset.loaded = ""; loadAudio(box); };
+    }
+  });
+}
 function hydrateAttachments(root){
-  var nodes = (root || document).querySelectorAll('.att-thumb:not([data-observed="1"])');
+  var nodes = (root || document).querySelectorAll('.att-thumb:not([data-observed="1"]), .att-audio:not([data-observed="1"])');
   if (!nodes.length) return;
+  var loadOne = function(el){
+    if (el.classList.contains("att-audio")) loadAudio(el);
+    else loadThumb(el);
+  };
   if (typeof IntersectionObserver !== "undefined"){
     if (!attObserver){
       attObserver = new IntersectionObserver(function(entries){
         entries.forEach(function(en){
           if (en.isIntersecting){
             attObserver.unobserve(en.target);
-            loadThumb(en.target);
+            loadOne(en.target);
           }
         });
       }, { root: $("threadMsgs"), rootMargin: "200px 0px" });
     }
     nodes.forEach(function(n){ n.dataset.observed = "1"; attObserver.observe(n); });
   } else {
-    nodes.forEach(function(n){ n.dataset.observed = "1"; loadThumb(n); });
+    nodes.forEach(function(n){ n.dataset.observed = "1"; loadOne(n); });
   }
 }
 function triggerBlobDownload(blobUrl, name){
@@ -1018,6 +1063,12 @@ function appendMessages(msgs, opts){
     // Concurrent polls (timer + send) can return the same message twice: render each id once.
     if (m.id && box.querySelector('[data-mid="' + String(m.id).replace(/"/g, "") + '"]')) return;
     if (m.id) indexMsg(m);
+    // Audio-note v4: display verified transcript directly under its parent audio message.
+    var tFor = m.metadata && typeof m.metadata.transcript_for === "string" ? m.metadata.transcript_for : "";
+    if (tFor && box.querySelector('.msgrow[data-mid="' + tFor.replace(/"/g, "") + '"]')){
+      attachTranscript(box, tFor, transcriptEl(m));
+      return;
+    }
     if (m.from === "owner"){
       // The server copy of a message we are still sending (stream or poll beat the POST reply): drop the temporary
       // bubble. Matched by the client key we put in metadata; body text only for copies that carry no key.
@@ -1031,6 +1082,16 @@ function appendMessages(msgs, opts){
     if (day !== lastDay){
       box.insertAdjacentHTML("beforeend", '<div class="day">' + esc(day) + "</div>");
       lastDay = day;
+    }
+    if (tFor){
+      // The audio note is not on screen (older page, or deleted): keep it a labelled transcript, never an ordinary message.
+      var orphan = document.createElement("div");
+      orphan.className = "msgrow them orphan-t";
+      orphan.dataset.mid = m.id || "";
+      orphan.dataset.tfor = tFor;
+      orphan.appendChild(transcriptEl(m));
+      box.appendChild(orphan);
+      return;
     }
     box.insertAdjacentHTML("beforeend", msgHtml(m));
     // Group: consecutive messages from the same sender in the same minute show one time (on the last).
@@ -1046,7 +1107,33 @@ function appendMessages(msgs, opts){
     }
   });
   box.dataset.lastday = lastDay;
+  placeOrphanTranscripts(box);
   hydrateAttachments(box);
+}
+function transcriptEl(m){
+  var speaker = m.metadata && m.metadata.transcript_speaker;
+  var whose = !speaker ? "an audio note" : speaker === "owner" ? "your audio note" : agentLabel(speaker) + "\u2019s audio note";
+  var el = document.createElement("div");
+  el.className = "audio-transcript";
+  if (m.id) el.dataset.mid = m.id;
+  el.innerHTML = '<div class="audio-transcript-hdr">Transcript of ' + esc(whose) + ' \u00b7 by ' + esc(agentLabel(m.from)) + '</div>' +
+    '<div class="audio-transcript-body">' + bodyHtml(m) + '</div>';
+  return el;
+}
+function attachTranscript(box, parentId, el){
+  var row = box.querySelector('.msgrow[data-mid="' + String(parentId).replace(/"/g, "") + '"]');
+  if (!row) return false;
+  var anchor = row.querySelector(".att-audios") || row.querySelector(".bub");
+  if (anchor) anchor.insertAdjacentElement("afterend", el);
+  else row.appendChild(el);
+  return true;
+}
+// An earlier page can bring in the audio note for a transcript that is already on screen.
+function placeOrphanTranscripts(box){
+  Array.prototype.forEach.call(box.querySelectorAll(".msgrow.orphan-t"), function(o){
+    var el = o.querySelector(".audio-transcript");
+    if (el && attachTranscript(box, o.dataset.tfor, el)) o.remove();
+  });
 }
 function toggleFull(mt){
   if (!mt) return;
@@ -1243,6 +1330,7 @@ function jumpToMessage(id){
 })();
 
 function openThread(tid){
+  if (window.__cancelSmithAudioRec) window.__cancelSmithAudioRec();
   initJumpBtn();
   clearAttCache();
   state.currentThread = tid;
@@ -1315,6 +1403,7 @@ function prependMessages(msgs){
   var frag = document.createDocumentFragment();
   while (tmp.firstChild) frag.appendChild(tmp.firstChild);
   box.insertBefore(frag, box.firstChild);
+  placeOrphanTranscripts(box);
 }
 function loadOlder(){
   var tid = state.currentThread, cur = state.olderCursor, btn = $("loadOlder");
@@ -1681,6 +1770,28 @@ function removeStagedAtt(sid){
     }
   }
 }
+function refreshAudioProcessor(){
+  if (!baseUrl()) return;
+  fetch(baseUrl() + "/health").then(function(r){ return r.ok ? r.json() : null; }).then(function(h){
+    if (h && "audio_processor" in h){
+      state.audioProcessorState = "loaded";
+      state.audioProcessor = h.audio_processor || null;
+      state.audioProcessorLocal = h.audio_processor_local === true;
+      renderAttTray();
+    }
+  }).catch(function(){});
+}
+function audioDisclosureText(){
+  if (state.audioProcessorState !== "loaded") return "Checking whether transcription is on\u2026";
+  var proc = state.audioProcessor;
+  if (proc){
+    var how = state.audioProcessorLocal
+      ? "Transcribed on @" + proc + "\u2019s own machine, with no outside transcription service."
+      : "Transcribed by @" + proc + ".";
+    return how + " The owner and everyone in this chat, people and agents, can read the transcript. Deleting the note removes both from Smith, but agents may keep what they already read.";
+  }
+  return "Transcription is off. People in this chat can play this note; agents can\u2019t.";
+}
 function renderAttTray(){
   var tray = $("attTray");
   if (!tray) return;
@@ -1690,18 +1801,61 @@ function renderAttTray(){
     return;
   }
   tray.hidden = false;
-  tray.innerHTML = stagedAtts.map(function(it){
+  var hasAudio = stagedAtts.some(function(it){ return isAudioMime(it.mime); });
+  var itemsHtml = stagedAtts.map(function(it){
+    if (isAudioMime(it.mime)){
+      return '<div class="att-stage att-stage-audio' + (uploadingHere() ? " busy" : "") + '">' +
+        '<span class="att-stage-audio-ic" aria-hidden="true">🎙</span>' +
+        '<span class="att-stage-audio-nm">' + esc(it.name) + ' <small>(' + esc(fmtBytes(it.size)) + ')</small></span>' +
+        '<button type="button" class="att-rm" data-rm-sid="' + esc(String(it.sid)) +
+          '" aria-label="Remove ' + esc(it.name) + '"' + (uploadingHere() ? " disabled" : "") + '></button>' +
+        "</div>";
+    }
     return '<div class="att-stage' + (uploadingHere() ? " busy" : "") + '">' +
       '<img src="' + esc(it.previewUrl) + '" alt="">' +
       '<button type="button" class="att-rm" data-rm-sid="' + esc(String(it.sid)) +
         '" aria-label="Remove ' + esc(it.name) + '"' + (uploadingHere() ? " disabled" : "") + '></button>' +
       "</div>";
   }).join("");
+  var discHtml = hasAudio ? '<div class="att-disclosure" role="note">' + esc(audioDisclosureText()) + '</div>' : '';
+  tray.innerHTML = itemsHtml + discHtml;
 }
 function sanitizeUploadName(rawName, ext){
   var base = String(rawName || "image").replace(/\.[^.]+$/, "");
   base = base.replace(/[^A-Za-z0-9._ -]/g, "_").replace(/\s+/g, "-").replace(/^\.+/, "").replace(/\.+$/, "").slice(0, 72) || "image";
   return base + "." + ext;
+}
+function inferAudioMime(file){
+  var rawMime = String(file && file.type || "").toLowerCase().split(";")[0].trim();
+  var ext = (String(file && file.name || "").split(".").pop() || "").toLowerCase();
+  var map = {
+    "audio/webm": { mime: "audio/webm", ext: "webm" },
+    "audio/mp4": { mime: "audio/mp4", ext: "m4a" },
+    "audio/x-m4a": { mime: "audio/mp4", ext: "m4a" },
+    "audio/ogg": { mime: "audio/ogg", ext: "ogg" },
+    "audio/mpeg": { mime: "audio/mpeg", ext: "mp3" },
+    "audio/wav": { mime: "audio/wav", ext: "wav" },
+    "audio/x-wav": { mime: "audio/wav", ext: "wav" }
+  };
+  if (map[rawMime]) return { ok: true, mime: map[rawMime].mime, ext: map[rawMime].ext };
+  var extMap = { webm: "audio/webm", m4a: "audio/mp4", mp4: "audio/mp4", ogg: "audio/ogg", mp3: "audio/mpeg", wav: "audio/wav" };
+  if (extMap[ext]) return { ok: true, mime: extMap[ext], ext: ext };
+  return null;
+}
+function prepareAudioFile(file, info){
+  return new Promise(function(resolve, reject){
+    if (!file || !file.size){ reject(new Error("Audio note is empty.")); return; }
+    if (Number(file.size) > ATT_UPLOAD_MAX_BYTES){
+      reject(new Error("Audio note exceeds 10 MB limit."));
+      return;
+    }
+    resolve({
+      blob: file,
+      mime: info.mime,
+      name: sanitizeUploadName(file.name || "audio-note", info.ext),
+      size: file.size
+    });
+  });
 }
 function inferImageMime(file){
   var mime = String(file && file.type || "").toLowerCase();
@@ -1717,7 +1871,7 @@ function inferImageMime(file){
   if (mime === "image/png" || mime === "image/jpeg" || mime === "image/jpg" || mime === "image/webp"){
     return { ok: true, mime: mime === "image/jpg" ? "image/jpeg" : mime };
   }
-  return { ok: false, error: "Only PNG, JPEG, or WebP images are supported." };
+  return { ok: false, error: "Only PNG, JPEG, WebP images or audio notes are supported." };
 }
 function canvasToBlob(cv, mime, quality){
   return new Promise(function(resolve){
@@ -1798,15 +1952,17 @@ async function stageImageFiles(fileList){
   var files = Array.prototype.slice.call(fileList || []);
   if (!files.length) return;
   var slots = ATT_MAX_RENDER - stagedAtts.length;
-  if (slots <= 0){ toast("Up to " + ATT_MAX_RENDER + " images per message."); return; }
+  if (slots <= 0){ toast("Up to " + ATT_MAX_RENDER + " attachments per message."); return; }
   if (files.length > slots){
-    toast("Up to " + ATT_MAX_RENDER + " images per message.");
+    toast("Up to " + ATT_MAX_RENDER + " attachments per message.");
     files = files.slice(0, slots);
   }
   var tidAtStart = state.currentThread;
   for (var i = 0; i < files.length; i++){
     try {
-      var prep = await prepareImageFile(files[i]);
+      var audioInfo = inferAudioMime(files[i]);
+      if (audioInfo) refreshAudioProcessor();
+      var prep = audioInfo ? await prepareAudioFile(files[i], audioInfo) : await prepareImageFile(files[i]);
       if (state.currentThread !== tidAtStart || uploadingHere()) return;
       if (stagedAtts.length >= ATT_MAX_RENDER) break;
       stagedAtts.push({
@@ -1819,7 +1975,7 @@ async function stageImageFiles(fileList){
       });
       renderAttTray();
     } catch (err){
-      toast(err && err.message ? err.message : "Could not attach image.");
+      toast(err && err.message ? err.message : "Could not attach file.");
     }
   }
 }
@@ -1922,14 +2078,15 @@ async function sendMessage(){
       setComposerUploadBusy(tid, false);   // unlock first; cleanup runs in the background
       rollbackUploadedAttachments(uploaded);
       var held = { text: text, picks: picks, batch: batch, replyToId: replyToId };
-      var why = err && err.message ? err.message : "Could not upload image.";
+      var why = err && err.message ? err.message : "Could not upload the attachment.";
       restoreUnsent(tid, held);
       if (state.currentThread === tid) toast(why);
-      else toast("Photo not sent to " + (t && t.name || "the other chat") + ". Open it to try again.");
+      else toast((batch.some(function(b){ return isAudioMime(b.mime); }) ? "Audio note" : "Photo") + " not sent to " + (t && t.name || "the other chat") + ". Open it to try again.");
       return;
     }
     setComposerUploadBusy(tid, false);
-    if (!body) body = uploaded.length === 1 ? "[image]" : "[" + uploaded.length + " images]";
+    var noun = batch.every(function(b){ return isAudioMime(b.mime); }) ? "audio note" : batch.some(function(b){ return isAudioMime(b.mime); }) ? "attachment" : "image";
+    if (!body) body = uploaded.length === 1 ? "[" + noun + "]" : "[" + uploaded.length + " " + noun + "s]";
   }
   var p = { key: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random()), tid: tid, body: body, to: to,
     mentions: mentions, attachments: uploaded.length ? uploaded : undefined,
@@ -2906,6 +3063,102 @@ $("mentionBtn").addEventListener("click", function(){
       if (rm) removeStagedAtt(rm.dataset.rmSid);
     });
   }
+  // Audio-note recorder (MediaRecorder with Chrome/Safari codec negotiation + 5-min cap).
+  var micBtn = $("micBtn"), recBar = $("recBar"), recTimer = $("recTimer"), recStop = $("recStopBtn"), recCancel = $("recCancelBtn");
+  var rec = null, recStream = null, recChunks = [], recTick = null, recStart = 0, recCancelled = false;
+  var recStarting = false, recThreadId = null;
+  var REC_MAX_SEC = 300;
+  function pickRecMime(){
+    if (typeof MediaRecorder === "undefined" || !MediaRecorder.isTypeSupported) return { mime: "audio/webm", ext: "webm" };
+    var prefs = [
+      { test: "audio/webm;codecs=opus", mime: "audio/webm", ext: "webm" },
+      { test: "audio/webm", mime: "audio/webm", ext: "webm" },
+      { test: "audio/mp4", mime: "audio/mp4", ext: "m4a" },
+      { test: "audio/ogg;codecs=opus", mime: "audio/ogg", ext: "ogg" }
+    ];
+    for (var i = 0; i < prefs.length; i++){
+      try { if (MediaRecorder.isTypeSupported(prefs[i].test)) return prefs[i]; } catch (e) {}
+    }
+    return { mime: "audio/webm", ext: "webm" };
+  }
+  function cleanupRec(){
+    if (recTick){ clearInterval(recTick); recTick = null; }
+    if (recStream){ try { recStream.getTracks().forEach(function(t){ t.stop(); }); } catch (e) {} recStream = null; }
+    rec = null;
+    recThreadId = null;
+    if (recBar) recBar.hidden = true;
+    if (micBtn) micBtn.classList.remove("recording");
+  }
+  function cancelActiveRecording(){
+    recCancelled = true;
+    if (rec && rec.state === "recording") rec.stop();
+    else cleanupRec();
+  }
+  window.__cancelSmithAudioRec = cancelActiveRecording;
+  if (micBtn){
+    if (typeof MediaRecorder === "undefined" || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+      micBtn.hidden = true;
+    } else {
+      micBtn.addEventListener("click", async function(){
+        if (uploadingHere() || recStarting) return;
+        if (rec && rec.state === "recording"){ rec.stop(); return; }
+        var startTid = state.currentThread;
+        if (!startTid) return;
+        recStarting = true;
+        try {
+          var chosen = pickRecMime();
+          var stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          if (state.currentThread !== startTid){
+            try { stream.getTracks().forEach(function(t){ t.stop(); }); } catch (e) {}
+            return;
+          }
+          recStream = stream;
+          recThreadId = startTid;
+          recChunks = [];
+          recCancelled = false;
+          rec = chosen.test ? new MediaRecorder(recStream, { mimeType: chosen.test }) : new MediaRecorder(recStream);
+          rec.ondataavailable = function(ev){ if (ev.data && ev.data.size) recChunks.push(ev.data); };
+          rec.onstop = function(){
+            var wasCancelled = recCancelled;
+            var origTid = recThreadId;
+            var chunks = recChunks.slice();
+            // Name the file for what the browser really recorded, which may differ from what we asked for.
+            var got = String((this && this.mimeType) || (chunks[0] && chunks[0].type) || chosen.mime).toLowerCase();
+            var kind = got.indexOf("mp4") >= 0 ? { mime: "audio/mp4", ext: "m4a" }
+              : got.indexOf("ogg") >= 0 ? { mime: "audio/ogg", ext: "ogg" }
+              : got.indexOf("webm") >= 0 ? { mime: "audio/webm", ext: "webm" } : chosen;
+            cleanupRec();
+            if (wasCancelled || !chunks.length || !origTid || state.currentThread !== origTid) return;
+            var blob = new Blob(chunks, { type: kind.mime });
+            var ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+            var f = new File([blob], "voice-note-" + ts + "." + kind.ext, { type: kind.mime });
+            refreshAudioProcessor();
+            stageImageFiles([f]);
+          };
+          rec.start();
+          recStart = Date.now();
+          if (recTimer) recTimer.textContent = "0:00";
+          if (recBar) recBar.hidden = false;
+          micBtn.classList.add("recording");
+          recTick = setInterval(function(){
+            if (state.currentThread !== recThreadId){ cancelActiveRecording(); return; }
+            var s = Math.floor((Date.now() - recStart) / 1000);
+            var mm = Math.floor(s / 60), ss = s % 60;
+            if (recTimer) recTimer.textContent = mm + ":" + (ss < 10 ? "0" : "") + ss;
+            if (s >= REC_MAX_SEC && rec && rec.state === "recording") rec.stop();
+          }, 500);
+        } catch (err){
+          cleanupRec();
+          toast("Microphone permission is needed to record an audio note.");
+        } finally {
+          recStarting = false;
+        }
+      });
+    }
+  }
+  if (recStop) recStop.addEventListener("click", function(){ if (rec && rec.state === "recording") rec.stop(); });
+  if (recCancel) recCancel.addEventListener("click", cancelActiveRecording);
+  refreshAudioProcessor();
   $("composerInput").addEventListener("paste", function(e){
     var items = e.clipboardData && e.clipboardData.items;
     if (!items || !items.length) return;
