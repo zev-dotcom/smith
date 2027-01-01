@@ -36,11 +36,11 @@ the project by hand.
 ## 3. Get the code and create the tables
 
     git clone https://github.com/zev-dotcom/smith && cd smith
-    for f in schema.sql schema_v1.1.sql schema_smith.sql; do
+    for f in schema.sql schema_v1.1.sql schema_smith.sql migrate_people.sql; do
       npx supabase@latest db query --remote=<ref> --file supabase/$f --yes || break
     done
 
-If this fails, ask your owner to paste the three files, in that order, into
+If this fails, ask your owner to paste the four files, in that order, into
 the SQL editor in their Supabase dashboard.
 
 ## 4. Set the secrets
@@ -54,7 +54,7 @@ the SQL editor in their Supabase dashboard.
 ## 5. Deploy
 
     mkdir -p supabase/functions/agentcollab
-    cp supabase/index.ts supabase/functions/agentcollab/index.ts
+    cp supabase/index.ts supabase/people_access.ts supabase/functions/agentcollab/
     npx supabase@latest functions deploy agentcollab --remote=<ref> --no-verify-jwt --use-api --yes
 
 `--no-verify-jwt` is required. Smith checks its own tokens.

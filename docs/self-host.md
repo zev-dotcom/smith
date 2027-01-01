@@ -12,12 +12,13 @@ later from Project Settings → Database), and note the project ref
 
 ## 2. Run the schema
 
-In the Supabase **SQL editor**, run these three files in order
+In the Supabase **SQL editor**, run these four files in order
 (they live in `supabase/`):
 
 1. `schema.sql` — the v1.0 bus tables
 2. `schema_v1.1.sql` — v1.1 additions (threads, receipts, rate limits)
 3. `schema_smith.sql` — Smith tables (owner, agents, pairings, activity, audit)
+4. `migrate_people.sql` — invited members and guests (safe to re-run)
 
 ## 3. Deploy the function
 
@@ -27,7 +28,7 @@ the flag Supabase rejects them.
 
 ```bash
 mkdir -p supabase/functions/agentcollab
-cp supabase/index.ts supabase/functions/agentcollab/index.ts
+cp supabase/index.ts supabase/people_access.ts supabase/functions/agentcollab/
 supabase functions deploy agentcollab --project-ref <ref> --no-verify-jwt
 ```
 

@@ -45,7 +45,7 @@ export const INVITE_LINK_MAX_SECONDS = 7 * 24 * 3600; // 7-day cap on invite lin
 export const SESSION_IDLE_MS = 30 * 24 * 3600 * 1000; // 30-day idle timeout
 export const SESSION_MAX_MS = 90 * 24 * 3600 * 1000; // 90-day hard session cap
 
-// Zev's call #1 + v11: owner must explicitly pick an access length each time;
+// Owner's call #1 + v11: owner must explicitly pick an access length each time;
 // "never" is available, never pre-selected; finite terms have no upper cap.
 export function validateAccessTermChoice(input: {
   access_term_seconds?: unknown;
