@@ -3159,7 +3159,7 @@ $("mentionBtn").addEventListener("click", function(){
           : /Android/.test(ua)
             ? (allowedHere
               ? "Chrome allows Smith, but your phone is not letting Chrome use the microphone. Open phone Settings, Apps, Chrome, Permissions, Microphone, and allow it."
-              : "On Android, Chrome controls the microphone, so it won\u2019t be listed under Smith\u2019s app permissions. Open Chrome, tap the three dots, then Settings, Site settings, Microphone. Tap " + location.hostname + " and allow it. Then check phone Settings, Apps, Chrome, Permissions, Microphone.")
+              : "On Android, Chrome controls the microphone, so it won\u2019t be listed under Smith\u2019s app permissions. Open Chrome, tap the three dots, then Settings, Site settings, Microphone. Make sure the switch at the top is on, and if " + location.hostname + " is listed as blocked, allow it. Then check phone Settings, Apps, Chrome, Permissions, Microphone.")
             : "In your browser, click the icon at the left of the address bar, set Microphone to Allow, then reload this page.";
         micSheet("Microphone is not allowed", ["Smith can\u2019t record because the microphone is blocked or the request was declined.", how].concat(why ? ["Details: " + why] : []), ["Try again", function(){ beginRecording(state.currentThread); }]);
       };
@@ -3219,10 +3219,15 @@ $("mentionBtn").addEventListener("click", function(){
         } catch (err){
           cleanupRec();
           var kind = err && err.name;
-          if (kind === "NotAllowedError" || kind === "SecurityError") micBlockedSheet(kind + (err.message ? ", " + err.message : ""));
-          else if (kind === "NotFoundError") toast("No microphone was found on this device.");
-          else if (kind === "NotReadableError") toast("The microphone is busy. Close other apps that use it and try again.");
-          else toast("Recording could not start (" + (kind || "unknown error") + "). Try again.");
+          // Always show what the browser actually reported, so a problem on one phone can be told apart.
+          var perm = "unknown";
+          try { perm = (await navigator.permissions.query({ name: "microphone" })).state; } catch (e) {}
+          var why = (kind || "unknown error") + (err && err.message ? ", " + err.message : "") + " (permission: " + perm + ", build " + SMITH_BUILD + ")";
+          var again = ["Try again", function(){ beginRecording(state.currentThread); }];
+          if (kind === "NotAllowedError" || kind === "SecurityError") micBlockedSheet(why);
+          else if (kind === "NotFoundError") micSheet("No microphone found", ["The browser reports no microphone on this device.", "Details: " + why], again);
+          else if (kind === "NotReadableError") micSheet("The microphone is busy", ["Close other apps that may be using it, then try again.", "Details: " + why], again);
+          else micSheet("Recording could not start", ["Details: " + why], again);
         } finally {
           recStarting = false;
         }
