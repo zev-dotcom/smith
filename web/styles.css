@@ -598,3 +598,14 @@ button,[role="button"],.trow,.reactbtn,.cbtn,.sendbtn,.iconbtn,.backbtn,.att-thu
 .att-stage-audio-nm{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .att-disclosure{flex-basis:100%;font-size:11.5px;line-height:1.4;color:var(--muted,#777);padding:4px 2px 0}
 #micBtn.recording{color:#e5484d}
+/* Phone fit: a fixed-width player, a wrapping tray, a readable recording bar, a wider text box. */
+.att-audios{width:min(270px,72vw)}
+.att-audio{width:100%;box-sizing:border-box}
+.att-tray{flex-wrap:wrap}
+.att-stage-audio{height:auto;min-height:44px;box-sizing:border-box;padding-right:44px;overflow:visible}
+.att-disclosure{padding-bottom:4px}
+.rec-bar{background:var(--bg2);border-top:1px solid var(--line);color:var(--ink)}
+.rec-timer{color:var(--ink)}
+.rec-label,.rec-cancel{color:var(--ink2)}
+.rec-stop{background:var(--ink);color:var(--bg)}
+@media (max-width:430px){.composer{gap:6px;padding-left:8px;padding-right:8px}}

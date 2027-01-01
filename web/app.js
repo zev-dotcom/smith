@@ -2052,14 +2052,15 @@ async function sendMessage(){
       setComposerUploadBusy(tid, false);   // unlock first; cleanup runs in the background
       rollbackUploadedAttachments(uploaded);
       var held = { text: text, picks: picks, batch: batch, replyToId: replyToId };
-      var why = err && err.message ? err.message : "Could not upload image.";
+      var why = err && err.message ? err.message : "Could not upload the attachment.";
       restoreUnsent(tid, held);
       if (state.currentThread === tid) toast(why);
-      else toast("Photo not sent to " + (t && t.name || "the other chat") + ". Open it to try again.");
+      else toast((batch.some(function(b){ return isAudioMime(b.mime); }) ? "Audio note" : "Photo") + " not sent to " + (t && t.name || "the other chat") + ". Open it to try again.");
       return;
     }
     setComposerUploadBusy(tid, false);
-    if (!body) body = uploaded.length === 1 ? "[image]" : "[" + uploaded.length + " images]";
+    var noun = batch.every(function(b){ return isAudioMime(b.mime); }) ? "audio note" : batch.some(function(b){ return isAudioMime(b.mime); }) ? "attachment" : "image";
+    if (!body) body = uploaded.length === 1 ? "[" + noun + "]" : "[" + uploaded.length + " " + noun + "s]";
   }
   var p = { key: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random()), tid: tid, body: body, to: to,
     mentions: mentions, attachments: uploaded.length ? uploaded : undefined,
