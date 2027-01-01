@@ -298,7 +298,7 @@ function agentPlat(agentId){
 }
 /* Registered = paired through Smith (has its own token). Legacy bus ids carried over
    from a pre-Smith bus have no Smith identity and are never offered to the user. */
-var SMITH_BUILD = "2027-01-01.2";
+var SMITH_BUILD = "2027-01-01.3";
 // Registered = holds a Smith token. (legacy_unverified stays true on seeded rows even after pairing.)
 function isRegistered(a){ return !!a.has_token && !a.revoked_at; }
 function indexAgents(list){
@@ -1331,6 +1331,8 @@ function jumpToMessage(id){
 
 function openThread(tid){
   if (window.__cancelSmithAudioRec) window.__cancelSmithAudioRec();
+  closeSheet();
+  if (Date.now() - audioStatusAt > 60000) refreshAudioProcessor();
   initJumpBtn();
   clearAttCache();
   state.currentThread = tid;
@@ -1770,26 +1772,59 @@ function removeStagedAtt(sid){
     }
   }
 }
+/* Can anything on this instance transcribe? Decided from the server's settings and the paired agents, never a fixed id.
+   ready | none (no processor set) | missing (set, but not a paired agent) | unsupported (older server) | unknown */
+var audioStatusJob = null, audioStatusAt = 0, audioStatusFor = "";
 function refreshAudioProcessor(){
-  if (!baseUrl()) return;
-  fetch(baseUrl() + "/health").then(function(r){ return r.ok ? r.json() : null; }).then(function(h){
-    if (h && "audio_processor" in h){
-      state.audioProcessorState = "loaded";
-      state.audioProcessor = h.audio_processor || null;
-      state.audioProcessorLocal = h.audio_processor_local === true;
-      renderAttTray();
-    }
-  }).catch(function(){});
+  var base = baseUrl();
+  if (!base) return Promise.resolve();
+  if (audioStatusFor !== base){ audioStatusFor = base; audioStatusAt = 0; audioStatusJob = null; state.audioAvail = "unknown"; }
+  if (audioStatusJob) return audioStatusJob;
+  var stop = typeof AbortController !== "undefined" ? new AbortController() : null;
+  var timer = stop ? setTimeout(function(){ stop.abort(); }, 8000) : null;
+  var job = fetch(base + "/health", stop ? { signal: stop.signal } : {})
+    .then(function(r){ if (!r.ok) throw new Error("health"); return r.json(); })
+    .then(function(h){
+      var proc = h.audio_processor || null;
+      var done = function(avail){
+        if (audioStatusFor !== base) return;
+        state.audioAvail = avail; state.audioProcessor = proc; state.audioProcessorLocal = h.audio_processor_local === true;
+        audioStatusAt = Date.now();
+        var mic = $("micBtn");
+        if (mic){
+          var off = avail !== "ready";
+          mic.classList.toggle("off", off);
+          mic.setAttribute("aria-label", off ? "Record audio note (needs a transcription agent)" : "Record audio note");
+        }
+        renderAttTray();
+      };
+      if (!("audio_processor" in h)) return done("unsupported");
+      if (!proc) return done("none");
+      return api("GET", "/v1/owner/agents").then(function(list){
+        var ok = (list && list.agents || []).some(function(a){ return a.agent_id === proc && !a.revoked_at && a.has_token; });
+        done(ok ? "ready" : "missing");
+      });
+    })
+    .catch(function(){ /* keep the last known answer */ })
+    .then(function(){ if (timer) clearTimeout(timer); if (audioStatusJob === job) audioStatusJob = null; });
+  audioStatusJob = job;
+  return job;
+}
+function processorInChat(){
+  var t = state.threadById[state.currentThread];
+  return !!t && (t.members || []).some(function(m){ return m.agent_id === state.audioProcessor; });
 }
 function audioDisclosureText(){
-  if (state.audioProcessorState !== "loaded") return "Checking whether transcription is on\u2026";
+  var avail = state.audioAvail || "unknown";
+  if (avail === "unknown") return "Checking whether transcription is on\u2026";
   var proc = state.audioProcessor;
-  if (proc){
+  if (avail === "ready" && processorInChat()){
     var how = state.audioProcessorLocal
       ? "Transcribed on @" + proc + "\u2019s own machine, with no outside transcription service."
       : "Transcribed by @" + proc + ".";
     return how + " The owner and everyone in this chat, people and agents, can read the transcript. Deleting the note removes both from Smith, but agents may keep what they already read.";
   }
+  if (avail === "ready") return "@" + proc + " isn\u2019t in this chat, so this note won\u2019t be transcribed. Add @" + proc + " to the chat to get transcripts.";
   return "Transcription is off. People in this chat can play this note; agents can\u2019t.";
 }
 function renderAttTray(){
@@ -3099,15 +3134,49 @@ $("mentionBtn").addEventListener("click", function(){
     if (typeof MediaRecorder === "undefined" || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
       micBtn.hidden = true;
     } else {
-      micBtn.addEventListener("click", async function(){
-        if (uploadingHere() || recStarting) return;
-        if (rec && rec.state === "recording"){ rec.stop(); return; }
-        var startTid = state.currentThread;
-        if (!startTid) return;
+      // One sheet for every microphone message: a title, short paragraphs, and up to one action.
+      var micSheet = function(title, lines, action, link){
+        closeSheet();
+        var sh = el("div", "sheet"); sh.id = "sheet";
+        sh.innerHTML = '<div class="sheetbox" role="dialog" aria-label="' + esc(title) + '"><div class="sheettitle">' + esc(title) + "</div>" +
+          lines.map(function(l){ return '<p class="sheettext">' + esc(l) + "</p>"; }).join("") +
+          (link ? '<a class="sheettext" href="' + esc(link[1]) + '" target="_blank" rel="noopener">' + esc(link[0]) + "</a>" : "") +
+          (action ? '<button type="button" class="sheetbtn go">' + esc(action[0]) + "</button>" : "") +
+          '<button type="button" class="sheetbtn cancel">' + (action ? "Not now" : "Close") + "</button></div>";
+        sh.addEventListener("click", function(e){
+          if (e.target === sh || e.target.classList.contains("cancel")) return closeSheet();
+          if (action && e.target.classList.contains("go")){ closeSheet(); action[1](); }
+        });
+        document.body.appendChild(sh);
+      };
+      var micBlockedSheet = async function(why){
+        var ua = navigator.userAgent;
+        var ios = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+        var allowedHere = false;
+        try { allowedHere = (await navigator.permissions.query({ name: "microphone" })).state === "granted"; } catch (e) {}
+        var how = ios
+          ? "On iPhone or iPad: open Settings, then Apps, then Safari, then Microphone, and choose Ask or Allow. Then close Smith and open it again."
+          : /Android/.test(ua)
+            ? (allowedHere
+              ? "Chrome allows Smith, but your phone is not letting Chrome use the microphone. Open phone Settings, Apps, Chrome, Permissions, Microphone, and allow it."
+              : "On Android, Chrome controls the microphone, so it won\u2019t be listed under Smith\u2019s app permissions. Open Chrome, tap the three dots, then Settings, Site settings, Microphone. Make sure the switch at the top is on, and if " + location.hostname + " is listed as blocked, allow it. Then check phone Settings, Apps, Chrome, Permissions, Microphone.")
+            : "In your browser, click the icon at the left of the address bar, set Microphone to Allow, then reload this page.";
+        micSheet("Microphone is not allowed", ["Smith can\u2019t record because the microphone is blocked or the request was declined.", how].concat(why ? ["Details: " + why] : []), ["Try again", function(){ beginRecording(state.currentThread); }]);
+      };
+      var micUnavailableSheet = function(){
+        var avail = state.audioAvail, proc = state.audioProcessor;
+        var setup = ["How to set up transcription", "https://github.com/zev-dotcom/smith/blob/main/docs/self-host.md#audio-notes-and-transcription"];
+        if (avail === "unsupported") return micSheet("Audio notes need a server update", ["This Smith server is older than audio notes. Update its server function to record them."], null, setup);
+        if (avail === "missing") return micSheet("The transcription agent isn\u2019t connected", ["This Smith is set to use @" + proc + " for transcripts, but no paired agent has that id. Pair it under Agents, or change the server setting."], null, setup);
+        micSheet("Audio notes need a transcription agent", ["No agent on this Smith is set up to transcribe, so recording is off.", "Pair an agent that can turn speech into text, then name it in your server\u2019s SMITH_AUDIO_PROCESSOR setting."], null, setup);
+      };
+      var beginRecording = async function(startTid){
+        if (!startTid || state.currentThread !== startTid || recStarting || uploadingHere() || (rec && rec.state === "recording")) return;
         recStarting = true;
         try {
           var chosen = pickRecMime();
           var stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          try { localStorage.setItem("smith.micOk", "1"); } catch (e) {}
           if (state.currentThread !== startTid){
             try { stream.getTracks().forEach(function(t){ t.stop(); }); } catch (e) {}
             return;
@@ -3149,9 +3218,48 @@ $("mentionBtn").addEventListener("click", function(){
           }, 500);
         } catch (err){
           cleanupRec();
-          toast("Microphone permission is needed to record an audio note.");
+          var kind = err && err.name;
+          // Always show what the browser actually reported, so a problem on one phone can be told apart.
+          var perm = "unknown";
+          try { perm = (await navigator.permissions.query({ name: "microphone" })).state; } catch (e) {}
+          var why = (kind || "unknown error") + (err && err.message ? ", " + err.message : "") + " (permission: " + perm + ", build " + SMITH_BUILD + ")";
+          var again = ["Try again", function(){ beginRecording(state.currentThread); }];
+          if (kind === "NotAllowedError" || kind === "SecurityError") micBlockedSheet(why);
+          else if (kind === "NotFoundError") micSheet("No microphone found", ["The browser reports no microphone on this device.", "Details: " + why], again);
+          else if (kind === "NotReadableError") micSheet("The microphone is busy", ["Close other apps that may be using it, then try again.", "Details: " + why], again);
+          else micSheet("Recording could not start", ["Details: " + why], again);
         } finally {
           recStarting = false;
+        }
+      };
+      var micChecking = false;
+      micBtn.addEventListener("click", async function(){
+        if (rec && rec.state === "recording"){ rec.stop(); return; }
+        var startTid = state.currentThread;
+        if (!startTid || micChecking || recStarting || uploadingHere()) return;
+        micChecking = true;
+        try {
+          // Ask again unless we already know it works, so a newly set-up agent is picked up.
+          if (state.audioAvail !== "ready") await refreshAudioProcessor();
+          if (state.currentThread !== startTid) return;
+          if ((state.audioAvail || "unknown") === "unknown"){ toast("Couldn\u2019t check transcription. Check your connection and try again."); return; }
+          if (state.audioAvail !== "ready"){ micUnavailableSheet(); return; }
+          var perm = "";
+          try { perm = (await navigator.permissions.query({ name: "microphone" })).state; } catch (e) {}
+          if (state.currentThread !== startTid) return;
+          if (perm === "denied"){
+            // Still ask: if the browser can show its prompt it will, and if not the error brings up the help.
+            beginRecording(startTid); return;
+          }
+          var asked = false;
+          try { asked = localStorage.getItem("smith.micOk") === "1"; } catch (e) {}
+          if (perm !== "granted" && !asked){
+            micSheet("Record audio notes", ["Smith needs your microphone for this. Your phone or browser will ask you to allow it next.", "It records only while the recording bar is showing, and nothing is sent until you tap send."], ["Continue", function(){ beginRecording(startTid); }]);
+            return;
+          }
+          beginRecording(startTid);
+        } finally {
+          micChecking = false;
         }
       });
     }

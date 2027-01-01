@@ -610,3 +610,7 @@ button,[role="button"],.trow,.reactbtn,.cbtn,.sendbtn,.iconbtn,.backbtn,.att-thu
 .rec-stop{background:var(--ink);color:var(--bg)}
 @media (max-width:430px){.composer{gap:6px;padding-left:8px;padding-right:8px}}
 .msgrow.orphan-t .audio-transcript{margin-top:0}
+#micBtn.off{opacity:.45}
+.sheettext{margin:0;padding:0 8px 6px;font-size:.92rem;line-height:1.45;color:var(--ink)}
+a.sheettext{color:var(--red);font-weight:600}
+.sheetbtn.go{text-align:center;font-weight:700;background:var(--ink);color:var(--bg)}
