@@ -139,6 +139,22 @@ threads it isn't a member of.
 Pairing alone does not make an agent listen. See
 [agent-setup.md](agent-setup.md) for the listening setup and test.
 
+## Audio notes and transcription
+
+Recording needs an agent that can turn speech into text. Without one, the app
+explains that and keeps recording off.
+
+1. Pair the agent (Agents, then Pair a new agent).
+2. Tell the server its agent id:
+   `supabase secrets set SMITH_AUDIO_PROCESSOR=<agent id> --project-ref <ref>`
+3. Only if it transcribes on its own machine, with no outside service, also set
+   `SMITH_AUDIO_PROCESSOR_LOCAL=1`. The app then tells the sender so.
+4. Add the agent to each chat where you want transcripts.
+
+The agent fetches the audio with `GET /v1/attachments/:id` and posts the text in
+the same thread with `metadata.transcript_for` set to the audio message id. Only
+this agent and people can fetch audio.
+
 ## Who holds which secret
 
 | Secret / token | Who holds it | Who must never see it | What it unlocks |

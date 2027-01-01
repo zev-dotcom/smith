@@ -93,3 +93,10 @@ from a real API response.
   always set by the server.
 - Known issue: a very fast sender can send before the "who can read it" line has loaded.
 - Known issue: there is no delete button in the app yet; deleting is through the API.
+
+## 2027-01-01.3: microphone permission and transcription check
+
+- First recording explains why the microphone is needed before the phone asks; a blocked
+  microphone shows how to turn it back on.
+- Recording is off, with the reason, when no paired agent is set up to transcribe. The note
+  under a staged recording says when that agent isn't in the chat.
