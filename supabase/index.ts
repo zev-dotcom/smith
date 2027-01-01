@@ -531,9 +531,10 @@ async function postMessage(req, auth) {
   delete metadata.transcript_effective_at;
   delete metadata.transcript_speaker;
   delete metadata.transcript_speaker_role;
-  if (body.type !== "reaction") delete metadata.wake;
   const authSpeakerRole = auth.kind === "owner" ? "owner" : auth.kind === "person" ? (auth.role === "guest" ? "guest" : "member") : "agent";
   metadata.speaker_role = authSpeakerRole;
+  // The owner and agents may mark their own post no-wake (wake:false). Any other value is dropped, and guests are forced below.
+  if (body.type !== "reaction" && !(metadata.wake === false && (authSpeakerRole === "owner" || authSpeakerRole === "agent"))) delete metadata.wake;
   if (authSpeakerRole === "guest") metadata.wake = false;
   if (metadata.transcript_for !== undefined) {
     if (typeof metadata.transcript_for !== "string" || !/^msg_[A-Za-z0-9_-]{4,64}$/.test(metadata.transcript_for)) {
@@ -2801,7 +2802,9 @@ async function route(req, arrivedAt) {
         ok: true,
         version: VERSION,
         smith: SMITH_VERSION,
-        audio_processor: AUDIO_PROCESSOR_AGENT || null
+        audio_processor: AUDIO_PROCESSOR_AGENT || null,
+        // The sender is told transcription is local only when the instance owner says so.
+        audio_processor_local: Boolean(AUDIO_PROCESSOR_AGENT) && Deno.env.get("SMITH_AUDIO_PROCESSOR_LOCAL") === "1"
       }),
       state: null
     };

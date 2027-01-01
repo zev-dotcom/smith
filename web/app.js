@@ -298,7 +298,7 @@ function agentPlat(agentId){
 }
 /* Registered = paired through Smith (has its own token). Legacy bus ids carried over
    from a pre-Smith bus have no Smith identity and are never offered to the user. */
-var SMITH_BUILD = "2027-01-01.1";
+var SMITH_BUILD = "2027-01-01.2";
 // Registered = holds a Smith token. (legacy_unverified stays true on seeded rows even after pairing.)
 function isRegistered(a){ return !!a.has_token && !a.revoked_at; }
 function indexAgents(list){
@@ -1065,22 +1065,9 @@ function appendMessages(msgs, opts){
     if (m.id) indexMsg(m);
     // Audio-note v4: display verified transcript directly under its parent audio message.
     var tFor = m.metadata && typeof m.metadata.transcript_for === "string" ? m.metadata.transcript_for : "";
-    if (tFor){
-      var parentRow = box.querySelector('.msgrow[data-mid="' + tFor.replace(/"/g, "") + '"]');
-      if (parentRow){
-        var existingT = parentRow.querySelector('.audio-transcript[data-mid="' + String(m.id || "").replace(/"/g, "") + '"]');
-        if (!existingT){
-          var tEl = document.createElement("div");
-          tEl.className = "audio-transcript";
-          if (m.id) tEl.dataset.mid = m.id;
-          tEl.innerHTML = '<div class="audio-transcript-hdr">Transcript · ' + esc(agentLabel(m.from)) + '</div>' +
-            '<div class="audio-transcript-body">' + bodyHtml(m) + '</div>';
-          var anchor = parentRow.querySelector(".att-audios") || parentRow.querySelector(".bub") || parentRow;
-          if (anchor === parentRow) parentRow.appendChild(tEl);
-          else anchor.insertAdjacentElement("afterend", tEl);
-        }
-        return;
-      }
+    if (tFor && box.querySelector('.msgrow[data-mid="' + tFor.replace(/"/g, "") + '"]')){
+      attachTranscript(box, tFor, transcriptEl(m));
+      return;
     }
     if (m.from === "owner"){
       // The server copy of a message we are still sending (stream or poll beat the POST reply): drop the temporary
@@ -1096,6 +1083,16 @@ function appendMessages(msgs, opts){
       box.insertAdjacentHTML("beforeend", '<div class="day">' + esc(day) + "</div>");
       lastDay = day;
     }
+    if (tFor){
+      // The audio note is not on screen (older page, or deleted): keep it a labelled transcript, never an ordinary message.
+      var orphan = document.createElement("div");
+      orphan.className = "msgrow them orphan-t";
+      orphan.dataset.mid = m.id || "";
+      orphan.dataset.tfor = tFor;
+      orphan.appendChild(transcriptEl(m));
+      box.appendChild(orphan);
+      return;
+    }
     box.insertAdjacentHTML("beforeend", msgHtml(m));
     // Group: consecutive messages from the same sender in the same minute show one time (on the last).
     var rows = box.querySelectorAll(".msgrow[data-mid]");
@@ -1110,7 +1107,33 @@ function appendMessages(msgs, opts){
     }
   });
   box.dataset.lastday = lastDay;
+  placeOrphanTranscripts(box);
   hydrateAttachments(box);
+}
+function transcriptEl(m){
+  var speaker = m.metadata && m.metadata.transcript_speaker;
+  var whose = !speaker ? "an audio note" : speaker === "owner" ? "your audio note" : agentLabel(speaker) + "\u2019s audio note";
+  var el = document.createElement("div");
+  el.className = "audio-transcript";
+  if (m.id) el.dataset.mid = m.id;
+  el.innerHTML = '<div class="audio-transcript-hdr">Transcript of ' + esc(whose) + ' \u00b7 by ' + esc(agentLabel(m.from)) + '</div>' +
+    '<div class="audio-transcript-body">' + bodyHtml(m) + '</div>';
+  return el;
+}
+function attachTranscript(box, parentId, el){
+  var row = box.querySelector('.msgrow[data-mid="' + String(parentId).replace(/"/g, "") + '"]');
+  if (!row) return false;
+  var anchor = row.querySelector(".att-audios") || row.querySelector(".bub");
+  if (anchor) anchor.insertAdjacentElement("afterend", el);
+  else row.appendChild(el);
+  return true;
+}
+// An earlier page can bring in the audio note for a transcript that is already on screen.
+function placeOrphanTranscripts(box){
+  Array.prototype.forEach.call(box.querySelectorAll(".msgrow.orphan-t"), function(o){
+    var el = o.querySelector(".audio-transcript");
+    if (el && attachTranscript(box, o.dataset.tfor, el)) o.remove();
+  });
 }
 function toggleFull(mt){
   if (!mt) return;
@@ -1380,6 +1403,7 @@ function prependMessages(msgs){
   var frag = document.createDocumentFragment();
   while (tmp.firstChild) frag.appendChild(tmp.firstChild);
   box.insertBefore(frag, box.firstChild);
+  placeOrphanTranscripts(box);
 }
 function loadOlder(){
   var tid = state.currentThread, cur = state.olderCursor, btn = $("loadOlder");
@@ -1752,19 +1776,21 @@ function refreshAudioProcessor(){
     if (h && "audio_processor" in h){
       state.audioProcessorState = "loaded";
       state.audioProcessor = h.audio_processor || null;
+      state.audioProcessorLocal = h.audio_processor_local === true;
       renderAttTray();
     }
   }).catch(function(){});
 }
 function audioDisclosureText(){
-  if (state.audioProcessorState !== "loaded"){
-    return "Checking transcription status… Readable by all thread members (people & agents) and owner.";
-  }
+  if (state.audioProcessorState !== "loaded") return "Checking whether transcription is on\u2026";
   var proc = state.audioProcessor;
   if (proc){
-    return "Transcribed by @" + proc + " · Readable by all thread members (people & agents) and owner · Deleting removes it in Smith (provider logs & prior agent history are outside cascade).";
+    var how = state.audioProcessorLocal
+      ? "Transcribed on @" + proc + "\u2019s own machine, with no outside transcription service."
+      : "Transcribed by @" + proc + ".";
+    return how + " The owner and everyone in this chat, people and agents, can read the transcript. Deleting the note removes both from Smith, but agents may keep what they already read.";
   }
-  return "Audio only — transcription is off · Readable by all thread members (people & agents) and owner.";
+  return "Transcription is off. People in this chat can play this note; agents can\u2019t.";
 }
 function renderAttTray(){
   var tray = $("attTray");
@@ -3096,11 +3122,16 @@ $("mentionBtn").addEventListener("click", function(){
             var wasCancelled = recCancelled;
             var origTid = recThreadId;
             var chunks = recChunks.slice();
+            // Name the file for what the browser really recorded, which may differ from what we asked for.
+            var got = String((this && this.mimeType) || (chunks[0] && chunks[0].type) || chosen.mime).toLowerCase();
+            var kind = got.indexOf("mp4") >= 0 ? { mime: "audio/mp4", ext: "m4a" }
+              : got.indexOf("ogg") >= 0 ? { mime: "audio/ogg", ext: "ogg" }
+              : got.indexOf("webm") >= 0 ? { mime: "audio/webm", ext: "webm" } : chosen;
             cleanupRec();
             if (wasCancelled || !chunks.length || !origTid || state.currentThread !== origTid) return;
-            var blob = new Blob(chunks, { type: chosen.mime });
+            var blob = new Blob(chunks, { type: kind.mime });
             var ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-            var f = new File([blob], "voice-note-" + ts + "." + chosen.ext, { type: chosen.mime });
+            var f = new File([blob], "voice-note-" + ts + "." + kind.ext, { type: kind.mime });
             refreshAudioProcessor();
             stageImageFiles([f]);
           };

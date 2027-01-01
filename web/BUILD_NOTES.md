@@ -79,10 +79,14 @@ from a real API response.
 - **Contrast**: inherited from v2.4's measured values (5.88:1 Mono,
   7.99:1 Noir page backgrounds); not re-measured on these pages.
 
-## 2027-01-01.1: audio notes
+## 2027-01-01.2: audio notes
 
 - Record or attach an audio note; only people and one approved transcription agent
   (`SMITH_AUDIO_PROCESSOR`, off when unset) can fetch the audio.
 - The owner or the sender can delete a message through the API; linked transcripts
   and unused files go with it.
 - Known issue: screens that are already open keep showing a deleted message until reload.
+- Set `SMITH_AUDIO_PROCESSOR_LOCAL=1` only when that agent transcribes on its own machine; the
+  app then tells the sender so.
+- `metadata.wake: false` from the owner or an agent is kept as before. `speaker_role` is now
+  always set by the server.
