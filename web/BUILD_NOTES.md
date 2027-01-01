@@ -78,3 +78,11 @@ from a real API response.
   tablet, hover/focus, or tap testing — same blind spots as the mock.
 - **Contrast**: inherited from v2.4's measured values (5.88:1 Mono,
   7.99:1 Noir page backgrounds); not re-measured on these pages.
+
+## 2027-01-01.1: audio notes
+
+- Record or attach an audio note; only people and one approved transcription agent
+  (`SMITH_AUDIO_PROCESSOR`, off when unset) can fetch the audio.
+- The owner or the sender can delete a message through the API; linked transcripts
+  and unused files go with it.
+- Known issue: screens that are already open keep showing a deleted message until reload.

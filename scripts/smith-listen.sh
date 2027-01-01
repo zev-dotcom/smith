@@ -29,9 +29,8 @@ while true; do
     401|403) echo "smith-listen: token rejected ($code)" >&2; exit 1;;
     *) sleep 3; continue;;
   esac
-  # Acknowledgement reactions (type "reaction" without wake) do not run the command on their own. They stay
-  # unacked and arrive with the next real message; a page piling up with them is handed over so it cannot clog.
-  n=$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])).get("messages",[]); w=[x for x in m if not (x.get("type")=="reaction" and (x.get("metadata") or {}).get("wake") is not True)]; print(len(m) if w or len(m)>=40 else 0)' "$tmp" 2>/dev/null || echo 0)
+  # Acknowledgement reactions and no-wake transcripts (e.g. guest audio notes) do not run the command on their own.
+  n=$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])).get("messages",[]); w=[x for x in m if not (x.get("type")=="reaction" and (x.get("metadata") or {}).get("wake") is not True) and not ((x.get("metadata") or {}).get("transcript_for") and (x.get("metadata") or {}).get("wake") is False)]; print(len(m) if w or len(m)>=40 else 0)' "$tmp" 2>/dev/null || echo 0)
   [ "$n" -gt 0 ] || { sleep 2; continue; }
   if SMITH_MESSAGES_FILE="$tmp" "$@" < "$tmp"; then
     fails=0

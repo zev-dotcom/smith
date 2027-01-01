@@ -68,7 +68,8 @@ const DB_OPTIONS = {
   connect_timeout: 2,
   idle_timeout: 20
 };
-let sql = postgres(poolerUrl(DB_URL), DB_OPTIONS);
+const TEST_NO_SERVE = Deno.env.get("SMITH_TEST_NO_SERVE") === "1";
+let sql: any = TEST_NO_SERVE ? null : postgres(poolerUrl(DB_URL), DB_OPTIONS);
 let poolStartedAt = -Infinity; // the first pool may be recycled; replacements get the cooldown
 // Option A (deploy-compat): the bus-table schema is selectable. Default
 // "cutout" (self-host); set SMITH_SCHEMA=agentcollab for the live deploy.
@@ -131,6 +132,7 @@ async function timedQuery(query, label, timeoutMs = QUERY_TIMEOUT_MS) {
 // missing at cold start (fully idempotent), so no separate DDL step is
 // needed on deploy — the function brings its own table.
 const startupAttachmentDDL = (async ()=>{
+  if (TEST_NO_SERVE) return;
   try {
     // One query when everything is already in place, so a cold start does not hold the small
     // connection pool with DDL while the first request waits.
@@ -193,6 +195,21 @@ async function runAttachmentSweep() {
     console.error("attachment sweep failed", e);
   }
 }
+// Audio-note v4 retention parity: when retention purge or deletion removes a
+// parent audio note, sweep any orphaned transcript whose parent is gone.
+async function runTranscriptSweep() {
+  try {
+    await timedQuery(sql`
+      delete from ${T("messages")} t
+      where t.metadata ? 'transcript_for'
+        and not exists (
+          select 1 from ${T("messages")} p
+          where p.id = t.metadata->>'transcript_for'
+        )`, "transcript_sweep", 4000);
+  } catch (e) {
+    console.error("transcript sweep failed", e);
+  }
+}
 // SPEC: purge runs on a cold start and at least daily (pg_cron job). Purge and sweep run after the
 // first response, one after the other, so they never hold up the request that woke the instance.
 let housekeeping: Promise<unknown> | null = null;
@@ -200,6 +217,7 @@ function startHousekeeping() {
   if (housekeeping) return;
   housekeeping = (async ()=>{
     await timedQuery(sql`select ${T("purge")}(${RETENTION_DAYS})`, "startup_purge", 15000).catch((e)=>console.error("startup purge failed", e));
+    await runTranscriptSweep();
     await startupAttachmentDDL;
     await runAttachmentSweep();
   })();
@@ -210,7 +228,7 @@ function startHousekeeping() {
 // runtime supports it so it never holds a process open on its own.
 try {
   if (typeof setInterval === "function") {
-    const sweepTimer = setInterval(()=>{ runAttachmentSweep(); }, 24 * 60 * 60 * 1000) as unknown as { unref?: () => void };
+    const sweepTimer = setInterval(()=>{ runTranscriptSweep(); runAttachmentSweep(); }, 24 * 60 * 60 * 1000) as unknown as { unref?: () => void };
     if (sweepTimer && typeof sweepTimer.unref === "function") sweepTimer.unref();
   }
 } catch { /* timer unsupported here: the cold-start sweep still applies */ }
@@ -507,6 +525,45 @@ async function postMessage(req, auth) {
   if (linkErr) return jres(422, {
     error: linkErr
   });
+  // Audio-note v4: strip client-spoofable speaker/transcript metadata on EVERY post,
+  // and stamp speaker_role strictly from authenticated identity.
+  delete metadata.speaker_role;
+  delete metadata.transcript_effective_at;
+  delete metadata.transcript_speaker;
+  delete metadata.transcript_speaker_role;
+  if (body.type !== "reaction") delete metadata.wake;
+  const authSpeakerRole = auth.kind === "owner" ? "owner" : auth.kind === "person" ? (auth.role === "guest" ? "guest" : "member") : "agent";
+  metadata.speaker_role = authSpeakerRole;
+  if (authSpeakerRole === "guest") metadata.wake = false;
+  if (metadata.transcript_for !== undefined) {
+    if (typeof metadata.transcript_for !== "string" || !/^msg_[A-Za-z0-9_-]{4,64}$/.test(metadata.transcript_for)) {
+      return jres(422, { error: "metadata.transcript_for must be a valid message id" });
+    }
+    if (!AUDIO_PROCESSOR_AGENT || auth.kind !== "agent" || auth.agentId !== AUDIO_PROCESSOR_AGENT) {
+      return jres(403, { error: "only the approved transcription processor may post transcripts" });
+    }
+    const parentRows = await timedQuery(sql`
+      select id, thread_id, from_agent, to_agent, created_at, metadata
+      from ${T("messages")} where id = ${metadata.transcript_for} limit 1`, "transcript_parent");
+    if (!parentRows.length) {
+      return jres(404, { error: "parent audio note not found or already deleted" });
+    }
+    const parent = parentRows[0];
+    if (parent.thread_id !== body.thread_id) {
+      return jres(422, { error: "transcript_for must reference a message in the same thread" });
+    }
+    const parentAtts = Array.isArray(parent.metadata?.attachments) ? parent.metadata.attachments : [];
+    if (!parentAtts.some((a: any) => isAudioMime(a?.mime))) {
+      return jres(422, { error: "transcript_for must reference an audio message" });
+    }
+    const speakerRole = parent.metadata?.speaker_role ?? (parent.from_agent === OWNER_ID ? "owner" : "agent");
+    metadata.transcript_for = parent.id;
+    metadata.transcript_effective_at = iso(parent.created_at);
+    metadata.transcript_speaker = parent.from_agent;
+    metadata.transcript_speaker_role = speakerRole;
+    // Inherit parent wake status: owner/member spoken requests wake agents; guest notes stay no-wake.
+    metadata.wake = parent.metadata?.wake !== false && speakerRole !== "guest";
+  }
   if (metadata.mentions !== undefined) {
     // @mentions: structured list of thread members. Anything that is not a member is dropped.
     if (!Array.isArray(metadata.mentions) || metadata.mentions.some((m)=>typeof m !== "string")) return jres(422, {
@@ -631,7 +688,9 @@ async function postMessage(req, auth) {
     if (auth.kind === "agent" || auth.kind === "owner") {
       urgentFlag = false;
       try { urgentFlag = await urgentDecision(from, body.thread_id, body.to, body.urgent === true); } catch (e) { console.error("urgent decision failed", e); }
-      if (!(body.type === "activity" && metadata.activity?.state === "running")) afterPostWake(body.thread_id, from, body.to, urgentFlag, body.body, metadata.mentions);
+      const isNoWakeTranscript = Boolean(metadata.transcript_for) && metadata.wake === false;
+      const pushHint = metadata.transcript_for ? "Transcript ready" : body.body;
+      if (!(body.type === "activity" && metadata.activity?.state === "running") && !isNoWakeTranscript) afterPostWake(body.thread_id, from, body.to, urgentFlag, pushHint, metadata.mentions);
     }
     // A new agent message brings an archived chat back to the home screen.
     if (auth.kind === "agent" && !String(body.thread_id).startsWith("th_wakecheck_")) timedQuery(sql`update ${S("smith_thread_prefs")} set archived_at = null where thread_id = ${body.thread_id} and archived_at is not null`, "unarchive_on_post").catch(()=>{});
@@ -654,6 +713,65 @@ async function postMessage(req, auth) {
     }
     throw e;
   }
+}
+// Audio-note v4 follow-up: deleting a message immediately cascades in the same
+// transaction to delete any linked transcripts (metadata.transcript_for = id)
+// and any attachments no longer referenced by surviving messages.
+async function deleteMessage(auth: any, msgId: string) {
+  if (auth.kind !== "owner" && auth.kind !== "agent") {
+    return jres(403, { error: "owner or sender token required" });
+  }
+  const rows = await timedQuery(sql`
+    select id, thread_id, from_agent, metadata
+    from ${T("messages")} where id = ${msgId} limit 1`, "msg_delete_lookup");
+  if (!rows.length) return jres(404, { error: "message not found" });
+  const m = rows[0];
+  // Enforce current thread membership (same gate as attachmentRoute): a sender
+  // removed from a thread can no longer delete old messages or their files.
+  const denied = await threadAccess(auth, m.thread_id);
+  if (denied) return denied;
+  if (auth.kind !== "owner" && m.from_agent !== auth.agentId) {
+    return jres(403, { error: "only the sender or the owner can delete a message" });
+  }
+  const attIds = (Array.isArray(m.metadata?.attachments) ? m.metadata.attachments : [])
+    .map((a: any) => a?.attachment_id)
+    .filter((x: unknown): x is string => typeof x === "string" && x.length > 0);
+  const actor = auth.kind === "owner" ? OWNER_ID : auth.agentId;
+  // Note: deleting only an attachment directly via DELETE /v1/attachments/:id is
+  // blocked with 409 while referenced by a message; deleting the parent message
+  // here cascades to linked transcripts and unreferenced attachments in one tx.
+  // Open web screens do not live-remove deleted messages until reload or thread switch.
+  const deletedTranscripts = await timedQuery(sql.begin(async (tx: any) => {
+    const tr = await tx`
+      delete from ${T("messages")}
+      where metadata->>'transcript_for' = ${msgId}
+      returning id`;
+    await tx`delete from ${T("messages")} where id = ${msgId}`;
+    if (attIds.length) {
+      if (auth.kind === "owner") {
+        await tx`
+          delete from ${S("smith_attachments")} a
+          where a.attachment_id = any(${attIds})
+            and not exists (
+              select 1 from ${T("messages")} sm
+              where sm.metadata->'attachments' @> jsonb_build_array(jsonb_build_object('attachment_id', a.attachment_id))
+            )`;
+      } else {
+        await tx`
+          delete from ${S("smith_attachments")} a
+          where a.attachment_id = any(${attIds})
+            and a.uploaded_by = ${auth.agentId}
+            and not exists (
+              select 1 from ${T("messages")} sm
+              where sm.metadata->'attachments' @> jsonb_build_array(jsonb_build_object('attachment_id', a.attachment_id))
+            )`;
+      }
+    }
+    await tx`insert into ${S("smith_audit")} (actor, action, detail)
+      values (${actor}, 'message_delete', ${sql.json({ message_id: msgId, thread_id: m.thread_id, deleted_transcripts: tr.map((r: any) => r.id) })})`;
+    return tr.map((r: any) => r.id);
+  }), "msg_delete_tx", 3500);
+  return jres(200, { id: msgId, deleted: true, deleted_transcripts: deletedTranscripts });
 }
 async function getMessagesInner(req, arrivedAt, auth) {
   const u = new URL(req.url);
@@ -727,7 +845,7 @@ async function getMessagesInner(req, arrivedAt, auth) {
         where tm.thread_id = ${T("messages")}.thread_id
           and tm.agent_id = ${auth.agentId}
           and tm.legacy_unverified = false
-          and ${T("messages")}.created_at >= tm.added_at
+          and coalesce((${T("messages")}.metadata->>'transcript_effective_at')::timestamptz, ${T("messages")}.created_at) >= tm.added_at
       )` : sql``}
       ${auth.kind === "legacy" && LEGACY_STRICT ? sql`and not exists (select 1 from ${S("smith_threads")} s where s.thread_id = ${T("messages")}.thread_id)` : sql``}
       order by created_at asc, id asc
@@ -740,7 +858,7 @@ async function getMessagesInner(req, arrivedAt, auth) {
   const holdMs = Math.min(wait, MAX_HOLD_SECONDS) * 1000;
   const deadline = arrivedAt + holdMs - Math.min(HOLD_MARGIN_MS, holdMs * 0.2);
   const holdStarted = Date.now();
-  const hasWakeable = (rs) => rs.some((r) => !(r.type === "reaction" && r.metadata?.wake !== true));
+  const hasWakeable = (rs) => rs.some((r) => !(r.type === "reaction" && r.metadata?.wake !== true) && !(r.metadata?.transcript_for && r.metadata?.wake === false));
   let rows = await queryOnce();
   while((rows.length === 0 || (wait > 0 && !hasWakeable(rows))) && Date.now() < deadline){
     await new Promise((r)=>setTimeout(r, Math.max(0, Math.min(1000, deadline - Date.now()))));
@@ -997,6 +1115,9 @@ const CLAIM_BUDGET_PER_HOUR = intEnv("SMITH_CLAIM_BUDGET_PER_HOUR", 20);
 // P2-10: optional pinned instance URL (SMITH_INSTANCE_URL); the request origin
 // is attacker-influenced behind a proxy, so config wins when set.
 const CONFIG_INSTANCE_URL = Deno.env.get("SMITH_INSTANCE_URL") ?? "";
+// Audio transcription processor agent id (empty = external/agent transcription OFF by default).
+// Only this single configured agent may fetch audio bytes or post metadata.transcript_for.
+let AUDIO_PROCESSOR_AGENT = (Deno.env.get("SMITH_AUDIO_PROCESSOR") ?? "").trim();
 
 async function sha256Hex(s) {
   const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
@@ -1570,14 +1691,27 @@ function avatarMime(b) {
 // binary types; the filename extension must agree with the sniffed type.
 // Text types must decode as strict UTF-8; JSON must additionally parse.
 // Returns the canonical MIME type, or null when the content is not allowed.
+function isAudioMime(mime: unknown): boolean {
+  return typeof mime === "string" && /^audio\/(webm|mp4|ogg|mpeg|wav)$/i.test(mime);
+}
 function attachmentMime(buf: Uint8Array, name: string) {
   const ext = (String(name).split(".").pop() ?? "").toLowerCase();
   const isPng = buf.length > 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
   const isJpeg = buf.length > 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
   const isPdf = buf.length > 5 && buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46 && buf[4] === 0x2d; // %PDF-
+  const isWebm = buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3; // EBML
+  const isMp4 = buf.length >= 8 && buf[4] === 0x66 && buf[5] === 0x74 && buf[6] === 0x79 && buf[7] === 0x70; // ftyp
+  const isOgg = buf.length >= 4 && buf[0] === 0x4f && buf[1] === 0x67 && buf[2] === 0x67 && buf[3] === 0x53; // OggS
+  const isMp3 = buf.length >= 3 && ((buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) || (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)); // ID3 or MPEG sync
+  const isWav = buf.length >= 12 && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 && buf[8] === 0x57 && buf[9] === 0x41 && buf[10] === 0x56 && buf[11] === 0x45; // RIFF....WAVE
   if (isPng) return ext === "png" ? "image/png" : null;
   if (isJpeg) return ext === "jpg" || ext === "jpeg" ? "image/jpeg" : null;
   if (isPdf) return ext === "pdf" ? "application/pdf" : null;
+  if (isWebm) return ext === "webm" ? "audio/webm" : null;
+  if (isMp4) return ext === "m4a" || ext === "mp4" ? "audio/mp4" : null;
+  if (isOgg) return ext === "ogg" ? "audio/ogg" : null;
+  if (isMp3) return ext === "mp3" ? "audio/mpeg" : null;
+  if (isWav) return ext === "wav" ? "audio/wav" : null;
   // No binary magic: only the text formats remain, chosen by extension.
   if (ext !== "txt" && ext !== "csv" && ext !== "json") return null;
   let text;
@@ -1600,7 +1734,7 @@ function validAttachmentName(n: unknown) {
   if (typeof n !== "string" || n.length === 0) return "name query param is required";
   if (n.length > 255) return "name must be at most 255 characters";
   if (/[/\\\x00-\x1f\x7f]/.test(n)) return "name must not contain path separators or control characters";
-  if (!/\.(png|jpe?g|pdf|txt|csv|json)$/i.test(n)) return "name must end with a supported extension (.png, .jpg, .jpeg, .pdf, .txt, .csv, .json)";
+  if (!/\.(png|jpe?g|pdf|txt|csv|json|webm|m4a|mp4|ogg|mp3|wav)$/i.test(n)) return "name must end with a supported extension (.png, .jpg, .jpeg, .pdf, .txt, .csv, .json, .webm, .m4a, .mp4, .ogg, .mp3, .wav)";
   return null;
 }
 // P2-1: streaming body reader with a hard cap. The content-length header is
@@ -1721,7 +1855,7 @@ async function uploadAttachment(req: Request, auth: any) {
   const buf = read.buf;
   if (buf.length === 0) return jres(422, { error: "file body required" });
   const mime = attachmentMime(buf, name);
-  if (!mime) return jres(415, { error: "attachment must be png, jpeg, pdf, txt, csv or json" });
+  if (!mime) return jres(415, { error: "attachment must be png, jpeg, pdf, txt, csv, json, webm, m4a, mp4, ogg, mp3 or wav" });
   const hash = await crypto.subtle.digest("SHA-256", buf);
   const sha256 = [...new Uint8Array(hash)].map((x: number)=> x.toString(16).padStart(2, "0")).join("");
   const attId = "att_" + ulid();
@@ -1770,6 +1904,16 @@ async function agentCanSeeAttachment(agentId: string, a: any) {
           and m.metadata->'attachments' @> ${sql.json([{ attachment_id: a.attachment_id }])}))`, "attachment_scope");
   return r.length > 0;
 }
+// Audio-note v4 rule: ONLY people (owner/person) with valid thread access or the
+// single configured approved processor may fetch audio bytes; all other credentials
+// (including non-processor agents and legacy tokens) are refused (403).
+function audioFetchDenied(mime: unknown, auth: any, approvedProcessor: string): boolean {
+  if (!isAudioMime(mime)) return false;
+  if (!auth) return true;
+  if (auth.kind === "owner" || auth.kind === "person") return false;
+  if (auth.kind === "agent" && approvedProcessor && auth.agentId === approvedProcessor) return false;
+  return true;
+}
 async function attachmentRoute(req: Request, auth: any, attId: string) {
   // Metadata first: the bytes are loaded only after the caller is allowed to read them.
   const rows = await timedQuery(sql`select attachment_id, thread_id, uploaded_by, name, mime, size_bytes, sha256 from ${S("smith_attachments")} where attachment_id = ${attId}`, "attachment_get");
@@ -1781,6 +1925,9 @@ async function attachmentRoute(req: Request, auth: any, attId: string) {
   } else {
     const denied = await threadAccess(auth, a.thread_id);
     if (denied) return denied;
+  }
+  if (req.method === "GET" && audioFetchDenied(a.mime, auth, AUDIO_PROCESSOR_AGENT)) {
+    return jres(403, { error: "audio attachments may only be fetched by people or the approved transcription processor" });
   }
   if (req.method === "DELETE") {
     const actor = auth.kind === "owner" ? OWNER_ID : auth.agentId;
@@ -2653,7 +2800,8 @@ async function route(req, arrivedAt) {
       res: jres(200, {
         ok: true,
         version: VERSION,
-        smith: SMITH_VERSION
+        smith: SMITH_VERSION,
+        audio_processor: AUDIO_PROCESSOR_AGENT || null
       }),
       state: null
     };
@@ -2709,6 +2857,8 @@ async function route(req, arrivedAt) {
     });
   if (path === "/v1/messages" && req.method === "POST") return done(await postMessage(req, auth));
   if (path === "/v1/messages" && req.method === "GET") return done(await getMessages(req, arrivedAt, auth));
+  const delMsg = req.method === "DELETE" ? /^\/v1\/messages\/([^/]+)$/.exec(path) : null;
+  if (delMsg) return done(await deleteMessage(auth, decodeURIComponent(delMsg[1])));
   if (path === "/v1/receipts" && req.method === "POST") return done(await postReceipt(req, auth));
   if (path === "/v1/threads" && req.method === "GET") {
     // Same path, class-dispatched: legacy keeps the exact v1.1 shape and
@@ -2916,10 +3066,11 @@ async function wakeUnread(agentId) {
   const r = await timedQuery(sql`
     select count(*)::int as n
     from ${T("messages")} m
-    join ${S("smith_thread_members")} tm on tm.thread_id = m.thread_id and tm.agent_id = ${agentId} and tm.legacy_unverified = false and m.created_at >= tm.added_at
+    join ${S("smith_thread_members")} tm on tm.thread_id = m.thread_id and tm.agent_id = ${agentId} and tm.legacy_unverified = false and coalesce((m.metadata->>'transcript_effective_at')::timestamptz, m.created_at) >= tm.added_at
     join ${S("smith_wake_hooks")} h on h.agent_id = ${agentId}
     where (m.to_agent = ${agentId} or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', ${agentId})) and m.from_agent <> ${agentId}
       and not (m.type = 'reaction' and coalesce(m.metadata->'wake', 'false'::jsonb) <> 'true'::jsonb)
+      and not ((m.metadata ? 'transcript_for') and coalesce(m.metadata->'wake', 'true'::jsonb) = 'false'::jsonb)
       and m.created_at > coalesce(h.last_poll_at, h.updated_at)`, "wake_unread");
   return r[0].n;
 }
@@ -3256,17 +3407,20 @@ async function agentUnreadState(agentId) {
       left join ${S("smith_wake_hooks")} h on h.agent_id = a.agent_id
       where a.agent_id = ${agentId})
     select
-      (select count(*)::int from ${T("messages")} m join ${S("smith_thread_members")} tm on tm.thread_id = m.thread_id and tm.agent_id = ${agentId} and tm.legacy_unverified = false and m.created_at >= tm.added_at, base
+      (select count(*)::int from ${T("messages")} m join ${S("smith_thread_members")} tm on tm.thread_id = m.thread_id and tm.agent_id = ${agentId} and tm.legacy_unverified = false and coalesce((m.metadata->>'transcript_effective_at')::timestamptz, m.created_at) >= tm.added_at, base
         where (m.to_agent = ${agentId} or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', ${agentId})) and m.from_agent <> ${agentId}
           and not (m.type = 'reaction' and coalesce(m.metadata->'wake', 'false'::jsonb) <> 'true'::jsonb)
+          and not ((m.metadata ? 'transcript_for') and coalesce(m.metadata->'wake', 'true'::jsonb) = 'false'::jsonb)
           and m.created_at > base.since) as unread,
-      (select extract(epoch from now() - min(m.created_at))::int from ${T("messages")} m join ${S("smith_thread_members")} tm on tm.thread_id = m.thread_id and tm.agent_id = ${agentId} and tm.legacy_unverified = false and m.created_at >= tm.added_at, base
+      (select extract(epoch from now() - min(m.created_at))::int from ${T("messages")} m join ${S("smith_thread_members")} tm on tm.thread_id = m.thread_id and tm.agent_id = ${agentId} and tm.legacy_unverified = false and coalesce((m.metadata->>'transcript_effective_at')::timestamptz, m.created_at) >= tm.added_at, base
         where (m.to_agent = ${agentId} or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', ${agentId})) and m.from_agent <> ${agentId}
           and not (m.type = 'reaction' and coalesce(m.metadata->'wake', 'false'::jsonb) <> 'true'::jsonb)
+          and not ((m.metadata ? 'transcript_for') and coalesce(m.metadata->'wake', 'true'::jsonb) = 'false'::jsonb)
           and m.created_at > base.since) as oldest_age_s,
-      (select m.id from ${T("messages")} m join ${S("smith_thread_members")} tm on tm.thread_id = m.thread_id and tm.agent_id = ${agentId} and tm.legacy_unverified = false and m.created_at >= tm.added_at
+      (select m.id from ${T("messages")} m join ${S("smith_thread_members")} tm on tm.thread_id = m.thread_id and tm.agent_id = ${agentId} and tm.legacy_unverified = false and coalesce((m.metadata->>'transcript_effective_at')::timestamptz, m.created_at) >= tm.added_at
         where (m.to_agent = ${agentId} or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', ${agentId})) and m.from_agent <> ${agentId}
           and not (m.type = 'reaction' and coalesce(m.metadata->'wake', 'false'::jsonb) <> 'true'::jsonb)
+          and not ((m.metadata ? 'transcript_for') and coalesce(m.metadata->'wake', 'true'::jsonb) = 'false'::jsonb)
         order by m.created_at desc, m.id desc limit 1) as newest_id`, "agent_unread_state");
   return r[0];
 }
@@ -3277,9 +3431,10 @@ async function unreadStatesFor(ids) {
     left join ${S("smith_agent_cursor")} c on c.agent_id = a.agent_id
     left join ${S("smith_wake_hooks")} h on h.agent_id = a.agent_id
     left join ${S("smith_thread_members")} tm on tm.agent_id = a.agent_id and tm.legacy_unverified = false
-    left join ${T("messages")} m on m.thread_id = tm.thread_id and m.created_at >= tm.added_at and m.from_agent <> a.agent_id
+    left join ${T("messages")} m on m.thread_id = tm.thread_id and coalesce((m.metadata->>'transcript_effective_at')::timestamptz, m.created_at) >= tm.added_at and m.from_agent <> a.agent_id
       and (m.to_agent = a.agent_id or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', a.agent_id))
       and not (m.type = 'reaction' and coalesce(m.metadata->'wake', 'false'::jsonb) <> 'true'::jsonb)
+      and not ((m.metadata ? 'transcript_for') and coalesce(m.metadata->'wake', 'true'::jsonb) = 'false'::jsonb)
       and m.created_at > coalesce(c.acked_at, h.last_poll_at, a.created_at)
     where a.agent_id = any(${ids}) group by a.agent_id`, "unread_states");
   return new Map(rows.map((r)=>[r.agent_id, r]));
@@ -3296,9 +3451,10 @@ async function peekMessages(auth) {
   try {
     const tr = await timedQuery(sql`
       select m.thread_id, count(*)::int as unread, min(m.created_at) as oldest
-      from ${T("messages")} m join ${S("smith_thread_members")} tm on tm.thread_id = m.thread_id and tm.agent_id = ${auth.agentId} and tm.legacy_unverified = false and m.created_at >= tm.added_at
+      from ${T("messages")} m join ${S("smith_thread_members")} tm on tm.thread_id = m.thread_id and tm.agent_id = ${auth.agentId} and tm.legacy_unverified = false and coalesce((m.metadata->>'transcript_effective_at')::timestamptz, m.created_at) >= tm.added_at
       where (m.to_agent = ${auth.agentId} or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', ${auth.agentId})) and m.from_agent <> ${auth.agentId}
         and not (m.type = 'reaction' and coalesce(m.metadata->'wake', 'false'::jsonb) <> 'true'::jsonb)
+        and not ((m.metadata ? 'transcript_for') and coalesce(m.metadata->'wake', 'true'::jsonb) = 'false'::jsonb)
         and m.created_at > coalesce((select coalesce(c.acked_at, h.last_poll_at, a.created_at) from ${S("smith_agents")} a left join ${S("smith_agent_cursor")} c on c.agent_id = a.agent_id left join ${S("smith_wake_hooks")} h on h.agent_id = a.agent_id where a.agent_id = ${auth.agentId}), 'epoch'::timestamptz)
         and m.thread_id not like 'th_wakecheck_%'
       group by m.thread_id order by min(m.created_at) asc limit 50`, "peek_threads");
@@ -3555,7 +3711,7 @@ function corsHeaders(req) {
     "vary": "Origin"
   };
 }
-Deno.serve(async (req)=>{
+if (!TEST_NO_SERVE) Deno.serve(async (req)=>{
   if (req.method === "OPTIONS") {
     const ch = corsHeaders(req);
     return ch ? new Response(null, { status: 204, headers: ch }) : jres(404, { error: "not found" });
@@ -3589,3 +3745,10 @@ Deno.serve(async (req)=>{
   startHousekeeping();
   return res;
 });
+
+export function __setTestOverrides(opts: { sql?: any; audioProcessor?: string }) {
+  if (!TEST_NO_SERVE) throw new Error("__setTestOverrides requires SMITH_TEST_NO_SERVE=1");
+  if ("sql" in opts) sql = opts.sql;
+  if ("audioProcessor" in opts) AUDIO_PROCESSOR_AGENT = (opts.audioProcessor ?? "").trim();
+}
+export { route, attachmentMime, validAttachmentName, isAudioMime, audioFetchDenied, runTranscriptSweep };
