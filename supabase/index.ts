@@ -3,6 +3,21 @@
 // Config via env only (no secrets in code): AGENTCOLLAB_TOKEN (preferred) or
 // CUTOUT_TOKEN, SUPABASE_DB_URL (auto), SMITH_SCHEMA (default "cutout").
 import postgres from "npm:postgres@3.4.5";
+import {
+  computeRestoreWindows,
+  computeTermUpdate,
+  isPersonActive,
+  isSessionValid,
+  personCanReadAt,
+  personPostPolicy,
+  SESSION_MAX_MS,
+  validateAccessTermChoice,
+  validateInviteInput,
+  type PeopleSettings,
+  type PersonRecord,
+  type PersonSession,
+  type ThreadPersonMembership,
+} from "./people_access.ts";
 const DB_URL = Deno.env.get("SUPABASE_DB_URL");
 const BUS_TOKEN = Deno.env.get("AGENTCOLLAB_TOKEN") ?? Deno.env.get("CUTOUT_TOKEN") ?? "";
 const RETENTION_DAYS = 30;
@@ -316,6 +331,7 @@ function rateIdentity(auth) {
   // otherwise cost a hash plus a DB lookup with no budget).
   if (!auth) return "unauthenticated";
   if (auth.kind === "agent") return `agent:${auth.agentId}`;
+  if (auth.kind === "person") return `person:${auth.personId}`;
   if (auth.kind === "owner") return "owner";
   // Legacy: X-Agent-Id is client-chosen, so a legacy caller could rotate the
   // header to dodge a per-id bucket. All legacy traffic shares one bucket;
@@ -527,15 +543,33 @@ async function postMessage(req, auth) {
   });
   // Audio-note v4: strip client-spoofable speaker/transcript metadata on EVERY post,
   // and stamp speaker_role strictly from authenticated identity.
+  const explicitNonPersonNoWake = (auth.kind === "owner" || auth.kind === "agent" || auth.kind === "legacy") && metadata.wake === false;
   delete metadata.speaker_role;
   delete metadata.transcript_effective_at;
   delete metadata.transcript_speaker;
   delete metadata.transcript_speaker_role;
-  const authSpeakerRole = auth.kind === "owner" ? "owner" : auth.kind === "person" ? (auth.role === "guest" ? "guest" : "member") : "agent";
-  metadata.speaker_role = authSpeakerRole;
-  // The owner and agents may mark their own post no-wake (wake:false). Any other value is dropped, and guests are forced below.
-  if (body.type !== "reaction" && !(metadata.wake === false && (authSpeakerRole === "owner" || authSpeakerRole === "agent"))) delete metadata.wake;
-  if (authSpeakerRole === "guest") metadata.wake = false;
+  if (body.type !== "reaction") delete metadata.wake;
+  if (explicitNonPersonNoWake) metadata.wake = false;
+  let personPolicy: { ok: true; speaker_role: "member" | "guest"; wake: boolean } | null = null;
+  let personTm: ThreadPersonMembership | null = null;
+  let personSettings: PeopleSettings | null = null;
+  if (auth.kind === "person") {
+    if (body.from !== auth.personId) return jres(403, { error: "from must match authenticated person" });
+    if (!await isManagedThread(body.thread_id)) return jres(403, { error: "thread not found or you are not a member" });
+    personTm = await getPersonThreadMembership(auth.personId, body.thread_id);
+    personSettings = await loadPeopleSettings();
+    // Pre-check active thread access before entering transaction; hourly wake cap is
+    // re-checked atomically under pg_advisory_xact_lock inside post_transaction.
+    const prePol = personPostPolicy(auth.person, auth.session, personTm, Date.now(), personSettings, 0);
+    if (!prePol.ok) return jres(prePol.status, { error: prePol.error });
+    personPolicy = body.type === "reaction" ? { ok: true, speaker_role: prePol.speaker_role, wake: false } : prePol;
+    metadata.speaker_role = personPolicy.speaker_role;
+    if (body.type === "reaction" || personPolicy.speaker_role === "guest" || !personPolicy.wake) {
+      metadata.wake = false;
+    }
+  } else {
+    metadata.speaker_role = auth.kind === "owner" ? "owner" : "agent";
+  }
   if (metadata.transcript_for !== undefined) {
     if (typeof metadata.transcript_for !== "string" || !/^msg_[A-Za-z0-9_-]{4,64}$/.test(metadata.transcript_for)) {
       return jres(422, { error: "metadata.transcript_for must be a valid message id" });
@@ -663,6 +697,22 @@ async function postMessage(req, auth) {
   const id = "msg_" + ulid();
   try {
     const rows = await timedQuery(sql.begin(async (tx)=>{
+      if (auth.kind === "person" && personTm && personSettings) {
+        await tx`select pg_advisory_xact_lock(hashtext('person_wake:' || ${auth.personId}))`;
+        const wc = await tx`
+          select count(*)::int as n from ${S("smith_audit")}
+          where actor = ${auth.personId} and action = 'person_member_wake' and at > now() - interval '1 hour'`;
+        const wakesLastHour = Number(wc[0]?.n ?? 0);
+        const pol = personPostPolicy(auth.person, auth.session, personTm, Date.now(), personSettings, wakesLastHour);
+        if (!pol.ok) throw Object.assign(new Error(pol.error), { status: pol.status });
+        personPolicy = body.type === "reaction" ? { ok: true, speaker_role: pol.speaker_role, wake: false } : pol;
+        metadata.speaker_role = personPolicy.speaker_role;
+        if (body.type === "reaction" || personPolicy.speaker_role === "guest" || !personPolicy.wake) {
+          metadata.wake = false;
+        } else {
+          delete metadata.wake;
+        }
+      }
       const r = await tx`
         insert into ${T("messages")} (id, thread_id, from_agent, to_agent, type, body, reply_to, metadata)
         values (${id}, ${body.thread_id}, ${from}, ${body.to},
@@ -682,6 +732,10 @@ async function postMessage(req, auth) {
         await tx`insert into ${S("smith_audit")} (actor, action, detail)
                  values (${auth.agentId}, 'activity_post', ${sql.json({ thread_id: body.thread_id })})`;
       }
+      if (auth.kind === "person" && personPolicy?.wake === true) {
+        await tx`insert into ${S("smith_audit")} (actor, action, detail)
+                 values (${auth.personId}, 'person_member_wake', ${sql.json({ thread_id: body.thread_id, message_id: id })})`;
+      }
       return r;
     }), "post_transaction", 3500);
     // Wake hooks: nudge recipients after the message is durable. Never blocks or fails the post.
@@ -689,9 +743,17 @@ async function postMessage(req, auth) {
     if (auth.kind === "agent" || auth.kind === "owner") {
       urgentFlag = false;
       try { urgentFlag = await urgentDecision(from, body.thread_id, body.to, body.urgent === true); } catch (e) { console.error("urgent decision failed", e); }
-      const isNoWakeTranscript = Boolean(metadata.transcript_for) && metadata.wake === false;
+      const isNoWake = metadata.wake === false || (body.type === "reaction" && metadata.wake !== true);
       const pushHint = metadata.transcript_for ? "Transcript ready" : body.body;
-      if (!(body.type === "activity" && metadata.activity?.state === "running") && !isNoWakeTranscript) afterPostWake(body.thread_id, from, body.to, urgentFlag, pushHint, metadata.mentions);
+      if (!(body.type === "activity" && metadata.activity?.state === "running") && !isNoWake) {
+        if (TEST_NO_SERVE && __testWakeSpy) __testWakeSpy({ threadId: body.thread_id, from, to: body.to });
+        afterPostWake(body.thread_id, from, body.to, urgentFlag, pushHint, metadata.mentions);
+      }
+    } else if (auth.kind === "person" && personPolicy?.wake === true && metadata.wake !== false) {
+      if (!(body.type === "activity" && metadata.activity?.state === "running")) {
+        if (TEST_NO_SERVE && __testWakeSpy) __testWakeSpy({ threadId: body.thread_id, from, to: body.to });
+        afterPostWake(body.thread_id, from, body.to, false, body.body, metadata.mentions);
+      }
     }
     // A new agent message brings an archived chat back to the home screen.
     if (auth.kind === "agent" && !String(body.thread_id).startsWith("th_wakecheck_")) timedQuery(sql`update ${S("smith_thread_prefs")} set archived_at = null where thread_id = ${body.thread_id} and archived_at is not null`, "unarchive_on_post").catch(()=>{});
@@ -700,6 +762,7 @@ async function postMessage(req, auth) {
     return jres(201, {
       id: rows[0].id,
       created_at: iso(rows[0].created_at),
+      ...(auth.kind === "person" ? { speaker_role: personPolicy?.speaker_role, wake_triggered: personPolicy?.wake === true } : {}),
       ...(body.urgent !== undefined && urgentFlag !== undefined ? { urgent: urgentFlag } : {})
     });
   } catch (e) {
@@ -719,7 +782,7 @@ async function postMessage(req, auth) {
 // transaction to delete any linked transcripts (metadata.transcript_for = id)
 // and any attachments no longer referenced by surviving messages.
 async function deleteMessage(auth: any, msgId: string) {
-  if (auth.kind !== "owner" && auth.kind !== "agent") {
+  if (auth.kind !== "owner" && auth.kind !== "agent" && auth.kind !== "person") {
     return jres(403, { error: "owner or sender token required" });
   }
   const rows = await timedQuery(sql`
@@ -785,8 +848,8 @@ async function getMessagesInner(req, arrivedAt, auth) {
   if (auth.kind === "owner") return jres(403, {
     error: "owner reads must use /v1/owner/*"
   });
-  const scopeAgent = auth.kind === "agent" ? auth.agentId : agentId;
-  if (threadId && auth.kind === "agent") {
+  const scopeAgent = auth.kind === "agent" ? auth.agentId : auth.kind === "person" ? null : agentId;
+  if (threadId && (auth.kind === "agent" || auth.kind === "person")) {
     if (!await isManagedThread(threadId) || !await isThreadMember(auth, threadId)) {
       return jres(403, {
         error: "thread not found or you are not a member"
@@ -848,6 +911,7 @@ async function getMessagesInner(req, arrivedAt, auth) {
           and tm.legacy_unverified = false
           and coalesce((${T("messages")}.metadata->>'transcript_effective_at')::timestamptz, ${T("messages")}.created_at) >= tm.added_at
       )` : sql``}
+      ${auth.kind === "person" ? sql`and ${personWindowFilterSql(auth.personId, auth.expiresAt, T("messages"))}` : sql``}
       ${auth.kind === "legacy" && LEGACY_STRICT ? sql`and not exists (select 1 from ${S("smith_threads")} s where s.thread_id = ${T("messages")}.thread_id)` : sql``}
       order by created_at asc, id asc
       limit ${limit}`;
@@ -859,10 +923,14 @@ async function getMessagesInner(req, arrivedAt, auth) {
   const holdMs = Math.min(wait, MAX_HOLD_SECONDS) * 1000;
   const deadline = arrivedAt + holdMs - Math.min(HOLD_MARGIN_MS, holdMs * 0.2);
   const holdStarted = Date.now();
-  const hasWakeable = (rs) => rs.some((r) => !(r.type === "reaction" && r.metadata?.wake !== true) && !(r.metadata?.transcript_for && r.metadata?.wake === false));
+  const hasWakeable = (rs) => rs.some((r) => !(r.type === "reaction" && r.metadata?.wake !== true) && r.metadata?.wake !== false);
   let rows = await queryOnce();
   while((rows.length === 0 || (wait > 0 && !hasWakeable(rows))) && Date.now() < deadline){
     await new Promise((r)=>setTimeout(r, Math.max(0, Math.min(1000, deadline - Date.now()))));
+    if (auth.kind === "person") {
+      const liveErr = await recheckPersonLiveAccess(auth, threadId);
+      if (liveErr) return liveErr;
+    }
     rows = await queryOnce();
   }
   console.log(`cutout poll_hold_ms=${Date.now() - holdStarted} requested_wait=${wait} effective_wait=${Math.min(wait, MAX_HOLD_SECONDS)}`);
@@ -995,14 +1063,18 @@ async function postReceipt(req, auth) {
     if (agent !== auth.agentId) return jres(403, {
       error: "agent must match authenticated agent"
     });
+  } else if (auth.kind === "person") {
+    if (agent !== auth.personId) return jres(403, {
+      error: "agent must match authenticated person"
+    });
   } else if (auth.agentId && agent !== auth.agentId) {
     return jres(403, {
       error: "agent must match authenticated agent"
     });
   }
-  // P1-B: an agent may only write receipts on messages it can actually read
-  // (verified membership of the message's thread, honoring the added_at history
-  // rule). The same 404 covers "not found" and "not yours": no existence oracle.
+  // P1-B: an agent or person may only write receipts on messages they can actually read
+  // (verified membership of the message's thread, honoring added_at / access windows).
+  // The same 404 covers "not found" and "not yours": no existence oracle.
   let exists;
   if (auth.kind === "agent") {
     exists = await timedQuery(sql`
@@ -1010,7 +1082,14 @@ async function postReceipt(req, auth) {
       join ${S("smith_thread_members")} tm on tm.thread_id = m.thread_id
         and tm.agent_id = ${auth.agentId}
         and tm.legacy_unverified = false
-      where m.id = ${mid} and m.created_at >= tm.added_at`, "receipt_readable");
+      where m.id = ${mid} and coalesce((m.metadata->>'transcript_effective_at')::timestamptz, m.created_at) >= tm.added_at`, "receipt_readable");
+    if (exists.length === 0) return jres(404, {
+      error: "message not found"
+    });
+  } else if (auth.kind === "person") {
+    exists = await timedQuery(sql`
+      select m.thread_id, m.metadata from ${T("messages")} m
+      where m.id = ${mid} and ${personWindowFilterSql(auth.personId, auth.expiresAt, sql`m`)}`, "receipt_person_readable");
     if (exists.length === 0) return jres(404, {
       error: "message not found"
     });
@@ -1201,6 +1280,61 @@ async function resolveAuth(req) {
       agentId: rows[0].agent_id
     };
   }
+  if (token.startsWith("sm_ppl_")) {
+    const rows = await timedQuery(sql`
+      select s.session_id, s.person_id, s.created_at as session_created_at,
+             s.last_seen_at, s.expires_at as session_expires_at, s.revoked_at as session_revoked_at,
+             p.display_name, p.created_at as person_created_at, p.expires_at as person_expires_at,
+             p.wake_enabled, p.removed_at as person_removed_at
+      from ${S("smith_person_sessions")} s
+      join ${S("smith_people")} p on p.person_id = s.person_id
+      where s.token_hash = ${await sha256Hex(token)}`, "auth_person");
+    if (!rows.length) {
+      await auditFailedAuth("person", { reason: "unknown_token" });
+      return null;
+    }
+    const r = rows[0];
+    const nowMs = Date.now();
+    const session: PersonSession = {
+      session_id: r.session_id,
+      person_id: r.person_id,
+      created_at: iso(r.session_created_at),
+      last_seen_at: iso(r.last_seen_at),
+      expires_at: iso(r.session_expires_at),
+      revoked_at: r.session_revoked_at ? iso(r.session_revoked_at) : null,
+    };
+    const person: PersonRecord = {
+      person_id: r.person_id,
+      display_name: r.display_name,
+      created_at: iso(r.person_created_at),
+      expires_at: r.person_expires_at ? iso(r.person_expires_at) : null,
+      wake_enabled: r.wake_enabled !== false,
+      removed_at: r.person_removed_at ? iso(r.person_removed_at) : null,
+    };
+    if (!isSessionValid(session, nowMs) || !isPersonActive(person, nowMs)) {
+      const reason = session.revoked_at ? "session_revoked"
+        : person.removed_at ? "person_removed"
+        : !isPersonActive(person, nowMs) ? "person_lapsed"
+        : "session_expired_or_idle";
+      await auditFailedAuth("person", { reason });
+      return null;
+    }
+    // Debounced last_seen_at refresh (>= 60s) to avoid write amplification on polls.
+    if (nowMs - Date.parse(session.last_seen_at) >= 60_000) {
+      timedQuery(sql`update ${S("smith_person_sessions")} set last_seen_at = now() where session_id = ${session.session_id}`, "person_session_touch").catch(() => {});
+    }
+    return {
+      kind: "person",
+      personId: person.person_id,
+      agentId: person.person_id,
+      sessionId: session.session_id,
+      displayName: person.display_name,
+      wakeEnabled: person.wake_enabled !== false,
+      expiresAt: person.expires_at,
+      person,
+      session,
+    };
+  }
   if (BUS_TOKEN && constantTimeEqual(token, BUS_TOKEN)) {
     const hid = req.headers.get("X-Agent-Id");
     const aid = hid && hid.length ? hid : null;
@@ -1239,8 +1373,42 @@ async function isManagedThread(threadId) {
   const rows = await timedQuery(sql`select 1 from ${S("smith_threads")} where thread_id = ${threadId}`, "thread_managed");
   return rows.length > 0;
 }
+async function getPersonThreadMembership(personId: string, threadId: string): Promise<ThreadPersonMembership | null> {
+  const rows = await timedQuery(sql`
+    select thread_id, person_id, role, joined_at, removed_at
+    from ${S("smith_thread_people")}
+    where thread_id = ${threadId} and person_id = ${personId}`, "person_member_check");
+  if (!rows.length) return null;
+  const r = rows[0];
+  return {
+    thread_id: r.thread_id,
+    person_id: r.person_id,
+    role: r.role,
+    joined_at: iso(r.joined_at),
+    removed_at: r.removed_at ? iso(r.removed_at) : null,
+  };
+}
+function personWindowFilterSql(personId: string, expiresAt: string | null, msgTable: any) {
+  const effTs = sql`coalesce((${msgTable}.metadata->>'transcript_effective_at')::timestamptz, ${msgTable}.created_at)`;
+  return sql`exists (
+    select 1 from ${S("smith_thread_people")} tp
+    where tp.thread_id = ${msgTable}.thread_id
+      and tp.person_id = ${personId}
+      and tp.removed_at is null
+      and ${effTs} >= tp.joined_at
+  ) and exists (
+    select 1 from ${S("smith_person_access_windows")} w
+    where w.person_id = ${personId}
+      and ${effTs} >= w.started_at
+      and (w.ended_at is null or ${effTs} < w.ended_at)
+  ) ${expiresAt ? sql`and ${effTs} < ${expiresAt}::timestamptz` : sql``}`;
+}
 async function isThreadMember(auth, threadId) {
   if (auth.kind === "owner") return true; // implicit member of every thread
+  if (auth.kind === "person") {
+    const tm = await getPersonThreadMembership(auth.personId, threadId);
+    return Boolean(tm && tm.removed_at === null);
+  }
   if (!auth.agentId) return false;
   const rows = await timedQuery(sql`select legacy_unverified from ${S("smith_thread_members")} where thread_id = ${threadId} and agent_id = ${auth.agentId}`, "member_check");
   if (!rows.length) return false;
@@ -1408,20 +1576,38 @@ async function postThread(req, auth) {
 }
 async function listThreadsSmith(auth) {
   const aid = auth.agentId;
-  const scope = auth.kind === "owner" ? sql`where t.thread_id not like ${WAKECHECK_LIKE}` : sql`where t.thread_id in (select thread_id from ${S("smith_thread_members")} where agent_id = ${aid})`;
+  const scope = auth.kind === "owner"
+    ? sql`where t.thread_id not like ${WAKECHECK_LIKE}`
+    : auth.kind === "person"
+      ? sql`where t.thread_id in (select thread_id from ${S("smith_thread_people")} where person_id = ${auth.personId} and removed_at is null)`
+      : sql`where t.thread_id in (select thread_id from ${S("smith_thread_members")} where agent_id = ${aid})`;
+  const msgJoinCond = auth.kind === "person"
+    ? sql`m.thread_id = t.thread_id and m.type <> 'reaction' and ${personWindowFilterSql(auth.personId, auth.expiresAt, sql`m`)}`
+    : sql`m.thread_id = t.thread_id and m.type <> 'reaction'`;
   const threads = await timedQuery(sql`
     select t.thread_id, t.name, max(m.created_at) as last_at,
       ${auth.kind === "owner"
         ? sql`count(*) filter (where m.from_agent <> ${OWNER_ID} and m.created_at > coalesce(orr.last_read_at, 'epoch'::timestamptz))::int`
-        : sql`count(*) filter (where (m.to_agent = ${aid} or m.to_agent = '*')
-        and not exists (select 1 from ${T("receipts")} r where r.message_id = m.id and r.agent = ${aid}))::int`} as unread
+        : auth.kind === "person"
+          ? sql`count(*) filter (where m.from_agent <> ${auth.personId}
+          and not exists (select 1 from ${T("receipts")} r where r.message_id = m.id and r.agent = ${auth.personId}))::int`
+          : sql`count(*) filter (where (m.to_agent = ${aid} or m.to_agent = '*')
+          and coalesce(m.metadata->'wake', 'true'::jsonb) <> 'false'::jsonb
+          and not exists (select 1 from ${T("receipts")} r where r.message_id = m.id and r.agent = ${aid}))::int`} as unread
     from ${S("smith_threads")} t
-    left join ${T("messages")} m on m.thread_id = t.thread_id and m.type <> 'reaction'
+    left join ${T("messages")} m on ${msgJoinCond}
     left join ${S("smith_owner_reads")} orr on orr.thread_id = t.thread_id
     ${scope}
     group by t.thread_id, t.name, orr.last_read_at
     order by last_at desc nulls last`, "smith_thread_list");
   const tids = threads.map((t)=>t.thread_id);
+  const myRoleBy = new Map();
+  if (auth.kind === "person" && tids.length) {
+    const rrows = await timedQuery(sql`
+      select thread_id, role from ${S("smith_thread_people")}
+      where person_id = ${auth.personId} and removed_at is null and thread_id = any(${tids})`, "person_thread_roles");
+    for (const r of rrows) myRoleBy.set(r.thread_id, r.role);
+  }
   const membersBy = new Map(), workingBy = new Map();
   if (tids.length) {
     const mrows = await timedQuery(sql`
@@ -1473,6 +1659,7 @@ async function listThreadsSmith(auth) {
         members: membersBy.get(t.thread_id) ?? [],
         working: workingBy.get(t.thread_id) ?? [],
         avatar_version: avatarBy.get(t.thread_id) ?? null,
+        ...(auth.kind === "person" ? { my_role: myRoleBy.get(t.thread_id) ?? null } : {}),
         ...(auth.kind === "owner" ? { archived: !!pf && pf.archived_at !== null, muted, muted_until: muted ? iso(pf.muted_until) : null } : {})
       };
     })
@@ -1593,7 +1780,12 @@ async function reactionAccess(auth, mid) {
     // Only messages sent since the agent joined; anything else looks like it does not exist.
     const ok = await timedQuery(sql`select 1 from ${T("messages")} msg
       join ${S("smith_thread_members")} tm on tm.thread_id = msg.thread_id and tm.agent_id = ${auth.agentId}
-      where msg.id = ${mid} and tm.legacy_unverified = false and msg.created_at >= tm.added_at`, "reaction_scope");
+      where msg.id = ${mid} and tm.legacy_unverified = false and coalesce((msg.metadata->>'transcript_effective_at')::timestamptz, msg.created_at) >= tm.added_at`, "reaction_scope");
+    if (!ok.length) return { err: jres(404, { error: "message not found" }) };
+  } else if (auth.kind === "person") {
+    const ok = await timedQuery(sql`
+      select 1 from ${T("messages")} msg
+      where msg.id = ${mid} and ${personWindowFilterSql(auth.personId, auth.expiresAt, sql`msg`)}`, "reaction_person_scope");
     if (!ok.length) return { err: jres(404, { error: "message not found" }) };
   } else {
     const denied = await threadAccess(auth, m[0].thread_id);
@@ -1603,6 +1795,7 @@ async function reactionAccess(auth, mid) {
     threadId: m[0].thread_id,
     actor: auth.kind === "owner" ? OWNER_ID : auth.agentId,
     target: m[0],
+    suppressWake: auth.kind === "person",
   };
 }
 async function emitReactionMessage(a, mid, emoji) {
@@ -1616,6 +1809,7 @@ async function emitReactionMessage(a, mid, emoji) {
   if (dup.length) return { emitted: false, woke: false };
 
   const plan = classifyReactionMessage(a.actor, emoji, a.target);
+  const allowWake = plan.wake && !a.suppressWake;
   const msgId = "msg_" + ulid();
   const body = plan.approvalNonBinding
     ? "Reacted " + emoji + " (reaction only — not an approval)"
@@ -1627,8 +1821,8 @@ async function emitReactionMessage(a, mid, emoji) {
       action: "add",
       target_from: a.target.from_agent,
     },
-    wake: plan.wake,
-    silent: plan.silent,
+    wake: allowWake,
+    silent: !allowWake,
     ...(plan.approvalNonBinding ? { approval_non_binding: true } : {}),
   };
   await timedQuery(sql`
@@ -1636,7 +1830,7 @@ async function emitReactionMessage(a, mid, emoji) {
     values (${msgId}, ${a.threadId}, ${a.actor}, ${plan.to}, 'reaction', ${body}, ${mid}, ${sql.json(meta)})`, "reaction_msg_insert");
 
   let woke = false;
-  if (plan.wake && plan.to && plan.to !== "*" && plan.to !== OWNER_ID) {
+  if (allowWake && plan.to && plan.to !== "*" && plan.to !== OWNER_ID) {
     const cool = await timedQuery(sql`
       select 1 from ${S("smith_audit")}
       where action = 'reaction_wake' and detail->>'agent_id' = ${plan.to} and detail->>'thread_id' = ${a.threadId}
@@ -1825,8 +2019,8 @@ async function threadAvatar(req, auth, threadId) {
 // re-checks membership of that thread, so a file is never reachable outside
 // the thread it was shared in.
 async function uploadAttachment(req: Request, auth: any) {
-  if (auth.kind !== "agent" && auth.kind !== "owner") {
-    return jres(403, { error: "agent or owner token required" });
+  if (auth.kind !== "agent" && auth.kind !== "owner" && auth.kind !== "person") {
+    return jres(403, { error: "agent, person, or owner token required" });
   }
   const q = new URL(req.url).searchParams;
   const threadId = q.get("thread_id");
@@ -1844,7 +2038,7 @@ async function uploadAttachment(req: Request, auth: any) {
   if (lenH === null) return jres(411, { error: "content-length required" });
   const len = Number(lenH);
   if (!Number.isFinite(len) || len > ATTACHMENT_MAX_BYTES) return jres(413, { error: "attachment exceeds 10 MB" });
-  const actor = auth.kind === "owner" ? OWNER_ID : auth.agentId;
+  const actor = auth.kind === "owner" ? OWNER_ID : auth.kind === "person" ? auth.personId : auth.agentId;
   const rl = await timedQuery(sql`select count(*)::int as n from ${S("smith_audit")} where action = 'attachment_upload' and actor = ${actor} and at > now() - interval '1 hour'`, "attachment_rate");
   if (rl[0].n >= ATTACHMENT_UPLOAD_PER_HOUR) return jres(429, { error: "attachment upload limit reached, try again later" });
   // P2-1: stream the body with a hard cap — the header check above is only a
@@ -1905,6 +2099,40 @@ async function agentCanSeeAttachment(agentId: string, a: any) {
           and m.metadata->'attachments' @> ${sql.json([{ attachment_id: a.attachment_id }])}))`, "attachment_scope");
   return r.length > 0;
 }
+// Window-scoped attachment visibility for people (spec v11):
+// Uses ONLY the referencing message's effective timestamp (NEVER upload timestamp)
+// when referenced by any message, preventing pre-lapse uploads posted during a lapse
+// from leaking after restore. Unreferenced uploads are visible only to their uploader
+// within an active access window (for pre-post upload -> attach flow).
+async function personCanSeeAttachment(auth: any, a: any): Promise<boolean> {
+  const tm = await getPersonThreadMembership(auth.personId, a.thread_id);
+  if (!tm || tm.removed_at !== null) return false;
+  const refRows = await timedQuery(sql`
+    select coalesce((m.metadata->>'transcript_effective_at')::timestamptz, m.created_at) as eff_at
+    from ${T("messages")} m
+    where m.thread_id = ${a.thread_id}
+      and m.metadata->'attachments' @> ${sql.json([{ attachment_id: a.attachment_id }])}`, "person_att_refs");
+  const wrows = await timedQuery(sql`
+    select started_at, ended_at from ${S("smith_person_access_windows")}
+    where person_id = ${auth.personId} order by id asc`, "person_att_windows");
+  const windows = wrows.map((w: any) => ({
+    started_at: iso(w.started_at),
+    ended_at: w.ended_at ? iso(w.ended_at) : null,
+  }));
+  const nowMs = Date.now();
+  if (refRows.length > 0) {
+    return refRows.some((r: any) => personCanReadAt(auth.person, auth.session, tm, windows, iso(r.eff_at), nowMs));
+  }
+  // Unreferenced upload: visible only to the uploading person within an active window.
+  if (a.uploaded_by !== auth.personId) return false;
+  let createdAt = a.created_at;
+  if (!createdAt) {
+    const cr = await timedQuery(sql`select created_at from ${S("smith_attachments")} where attachment_id = ${a.attachment_id}`, "person_att_created");
+    createdAt = cr[0]?.created_at;
+  }
+  if (!createdAt) return false;
+  return personCanReadAt(auth.person, auth.session, tm, windows, iso(createdAt), nowMs);
+}
 // Audio-note v4 rule: ONLY people (owner/person) with valid thread access or the
 // single configured approved processor may fetch audio bytes; all other credentials
 // (including non-processor agents and legacy tokens) are refused (403).
@@ -1923,6 +2151,8 @@ async function attachmentRoute(req: Request, auth: any, attId: string) {
   if (auth.kind === "agent") {
     // Same answer for "no such file" and "not yours".
     if (!await agentCanSeeAttachment(auth.agentId, a)) return jres(404, { error: "attachment not found" });
+  } else if (auth.kind === "person") {
+    if (!await personCanSeeAttachment(auth, a)) return jres(404, { error: "attachment not found" });
   } else {
     const denied = await threadAccess(auth, a.thread_id);
     if (denied) return denied;
@@ -1968,8 +2198,9 @@ async function resolveAttachmentRefs(req: Request, list: any[], threadId: string
   if (ids.length) {
     const rows = await timedQuery(sql`select attachment_id, thread_id, uploaded_by, name, mime, size_bytes, sha256 from ${S("smith_attachments")} where attachment_id = any(${ids})`, "attachment_resolve");
     for (const r of rows) {
-      // Otherwise a late joiner could share an old file id into the thread and then read it.
+      // Otherwise a late joiner or restored person could share an old/lapse-gap file id into the thread and then read it.
       if (auth.kind === "agent" && !await agentCanSeeAttachment(auth.agentId, r)) continue;
+      if (auth.kind === "person" && !await personCanSeeAttachment(auth, r)) continue;
       byId.set(r.attachment_id, r);
     }
   }
@@ -2167,7 +2398,7 @@ function parseFeedQuery(req) {
     latest: u.searchParams.get("latest") === "1"
   };
 }
-async function feedMessages(threadId, cursor, limit, agentId, latest, before) {
+async function feedMessages(threadId, cursor, limit, agentId, latest, before, personScope = null) {
   // Backward mode (latest=1 with no since cursor, or any before cursor) reads
   // newest-first, one extra row to learn whether older messages remain, then
   // flips the page back to chronological order.
@@ -2177,7 +2408,7 @@ async function feedMessages(threadId, cursor, limit, agentId, latest, before) {
            (extract(epoch from created_at) * 1000000)::bigint as created_us, metadata
     from ${T("messages")} m
     where m.thread_id = ${threadId}
-    ${agentId ? sql`and m.created_at >= coalesce((select tm.added_at from ${S("smith_thread_members")} tm where tm.thread_id = ${threadId} and tm.agent_id = ${agentId}), 'infinity'::timestamptz)` : sql``}
+    ${personScope ? sql`and ${personWindowFilterSql(personScope.personId, personScope.expiresAt, sql`m`)}` : agentId ? sql`and coalesce((m.metadata->>'transcript_effective_at')::timestamptz, m.created_at) >= coalesce((select tm.added_at from ${S("smith_thread_members")} tm where tm.thread_id = ${threadId} and tm.agent_id = ${agentId}), 'infinity'::timestamptz)` : sql``}
     ${cursor ? sql`and (((extract(epoch from m.created_at) * 1000000)::bigint > ${cursor.us}) or (((extract(epoch from m.created_at) * 1000000)::bigint = ${cursor.us}) and m.id > ${cursor.id}))` : sql``}
     ${before ? sql`and (((extract(epoch from m.created_at) * 1000000)::bigint < ${before.us}) or (((extract(epoch from m.created_at) * 1000000)::bigint = ${before.us}) and m.id < ${before.id}))` : sql``}
     ${desc ? sql`order by m.created_at desc, m.id desc` : sql`order by m.created_at asc, m.id asc`}
@@ -2188,14 +2419,36 @@ async function feedMessages(threadId, cursor, limit, agentId, latest, before) {
   rows.reverse();
   return { rows, hasOlder };
 }
-async function buildFeed(threadId, q, redactLabel, agentId) {
-  const { rows, hasOlder } = await feedMessages(threadId, q.cursor, q.limit, agentId, q.latest, q.before);
-  const messages = await enrichMessages(rows, redactLabel, agentId == null);
+async function buildFeed(threadId, q, redactLabel, agentId, personScope = null) {
+  const { rows, hasOlder } = await feedMessages(threadId, q.cursor, q.limit, agentId, q.latest, q.before, personScope);
+  const messages = await enrichMessages(rows, redactLabel, agentId == null && personScope == null);
   // Working state is evaluated on read (expires_at > now()): a crashed agent's
   // dots clear within the TTL with no client timer to trust.
   const wrows = await timedQuery(sql`select agent_id, started_at from ${S("smith_activity")} where thread_id = ${threadId} and expires_at > now() order by agent_id asc`, "feed_working");
+  const personNames: Record<string, string> = {};
+  try {
+    const pids = new Set<string>();
+    for (const m of messages) {
+      if (typeof m.from === "string" && m.from.startsWith("ppl_")) pids.add(m.from);
+      if (typeof m.to === "string" && m.to.startsWith("ppl_")) pids.add(m.to);
+      for (const r of (m.reactions || [])) {
+        for (const a of (r.actors || [])) if (typeof a === "string" && a.startsWith("ppl_")) pids.add(a);
+      }
+    }
+    const pnRows = pids.size
+      ? await timedQuery(sql`
+          select distinct p.person_id, p.display_name from ${S("smith_people")} p
+          left join ${S("smith_thread_people")} tp on tp.person_id = p.person_id and tp.thread_id = ${threadId} and tp.removed_at is null
+          where tp.person_id is not null or p.person_id = any(${[...pids]})`, "feed_person_names")
+      : await timedQuery(sql`
+          select p.person_id, p.display_name from ${S("smith_people")} p
+          join ${S("smith_thread_people")} tp on tp.person_id = p.person_id
+          where tp.thread_id = ${threadId} and tp.removed_at is null`, "feed_person_names");
+    for (const r of pnRows) personNames[r.person_id] = r.display_name;
+  } catch { /* smith_people table absent in minimal unit tests */ }
   return {
     messages,
+    person_names: personNames,
     next_cursor: rows.length ? encodeCursor(Number(rows[rows.length - 1].created_us), rows[rows.length - 1].id) : q.since ?? null,
     // Backward reads only: whether older messages exist, and the cursor to pass
     // as before= for the next older page (the oldest message returned).
@@ -2207,7 +2460,7 @@ async function buildFeed(threadId, q, redactLabel, agentId) {
         agent_id: r.agent_id,
         started_at: iso(r.started_at)
       })),
-    ...(agentId == null ? { presence: await threadPresence(threadId) } : {})
+    ...(agentId == null && personScope == null ? { presence: await threadPresence(threadId) } : {})
   };
 }
 async function threadFeed(req, auth, threadId) {
@@ -2221,6 +2474,9 @@ async function threadFeed(req, auth, threadId) {
   // '-infinity'.
   const q = parseFeedQuery(req);
   if (q.error) return q.error;
+  if (auth.kind === "person") {
+    return jres(200, await buildFeed(threadId, q, "feed_redact", null, { personId: auth.personId, expiresAt: auth.expiresAt }));
+  }
   return jres(200, await buildFeed(threadId, q, "feed_redact", auth.kind === "owner" ? null : auth.agentId));
 }
 // ---- working-on-reply activity (the cue dots) -----------------------------------
@@ -2790,6 +3046,565 @@ async function ownerAudit(req, auth) {
       }))
   });
 }
+// ---- People Slice 2: Invite, Redeem, Term Lifecycle & Session Endpoints ----
+async function ownerCreatePersonInvite(req: Request, auth: any) {
+  const denied = requireOwner(auth);
+  if (denied) return denied;
+  let body: any;
+  try { body = await req.json(); } catch { return jres(400, { error: "invalid JSON body" }); }
+  const isReentry = body?.invite_kind === "reentry";
+  let displayName = typeof body?.display_name === "string" ? body.display_name.trim() : "";
+  if (!isReentry && (!displayName || displayName.length > 80)) {
+    return jres(422, { error: "display_name must be 1..80 characters" });
+  }
+  if (displayName.length > 80) return jres(422, { error: "display_name must be 1..80 characters" });
+  const role = isReentry ? null : body?.role;
+  if (!isReentry && role !== "member" && role !== "guest") {
+    return jres(422, { error: "role must be 'member' or 'guest'" });
+  }
+  const v = validateInviteInput({
+    invite_kind: body?.invite_kind,
+    target_person_id: body?.target_person_id ?? null,
+    thread_ids: body?.thread_ids,
+    role: body?.role,
+    link_ttl_seconds: body?.link_ttl_seconds,
+    access_term_seconds: body?.access_term_seconds,
+    never_expires: body?.never_expires,
+  });
+  if (!v.ok) return jres(422, { error: v.error });
+
+  const nowMs = Date.now();
+  let threadIds: string[] = [];
+  if (isReentry) {
+    const pr = await timedQuery(sql`
+      select person_id, display_name, created_at, expires_at, wake_enabled, removed_at
+      from ${S("smith_people")} where person_id = ${body.target_person_id} limit 1`, "people_reentry_target");
+    if (!pr.length) return jres(404, { error: "target person not found" });
+    const person = {
+      ...pr[0],
+      created_at: iso(pr[0].created_at),
+      expires_at: pr[0].expires_at ? iso(pr[0].expires_at) : null,
+      removed_at: pr[0].removed_at ? iso(pr[0].removed_at) : null,
+    };
+    if (!isPersonActive(person, nowMs)) {
+      return jres(403, { error: "lapsed or removed person cannot receive a re-entry invite" });
+    }
+    if (!displayName) displayName = String(person.display_name || "Person");
+  } else {
+    const normName = displayName.replace(/^@+/, "").trim().toLowerCase();
+    if (!normName || normName === OWNER_ID || normName === "system") {
+      return jres(422, { error: "display_name cannot match owner or a reserved name" });
+    }
+    const agentClash = await timedQuery(sql`
+      select 1 from ${S("smith_agents")}
+      where lower(agent_id) = ${normName}
+         or lower(trim(coalesce(display_name, ''))) = ${normName}
+      limit 1`, "people_invite_name_check");
+    if (agentClash.length) {
+      return jres(422, { error: "display_name cannot match an agent name" });
+    }
+    threadIds = [...new Set((body.thread_ids as string[]).map((t) => String(t).trim()).filter(Boolean))];
+    if (!threadIds.length) return jres(422, { error: "thread_ids must contain at least one thread" });
+  }
+
+  const code = newPairingCode();
+  const codeHash = await sha256Hex(code.raw);
+  const inviteId = "inv_" + ulid();
+  const linkExpiresAt = new Date(nowMs + v.link_ttl_seconds * 1000).toISOString();
+  await timedQuery(sql`
+    insert into ${S("smith_person_invites")}
+      (invite_id, code_hash, invite_kind, target_person_id, thread_ids, display_name, role, access_term_seconds, invite_expires_at)
+    values (${inviteId}, ${codeHash}, ${body.invite_kind}, ${body.target_person_id ?? null}, ${threadIds},
+      ${displayName}, ${role}, ${v.access_term_seconds}, ${linkExpiresAt}::timestamptz)`, "people_invite_insert");
+  await audit(OWNER_ID, "person_invite_create", {
+    invite_id: inviteId, invite_kind: body.invite_kind, role, thread_ids: threadIds,
+    access_term_seconds: v.access_term_seconds, invite_expires_at: linkExpiresAt,
+  });
+  return jres(201, {
+    invite_id: inviteId,
+    code: code.display,
+    invite_kind: body.invite_kind,
+    role,
+    thread_ids: threadIds,
+    access_term_seconds: v.access_term_seconds,
+    invite_expires_at: linkExpiresAt,
+  });
+}
+
+async function ownerRevokePersonInvite(auth: any, inviteId: string) {
+  const denied = requireOwner(auth);
+  if (denied) return denied;
+  const rows = await timedQuery(sql`
+    update ${S("smith_person_invites")} set revoked_at = now()
+    where invite_id = ${inviteId} and revoked_at is null and redeemed_at is null
+    returning invite_id`, "people_invite_revoke");
+  if (!rows.length) return jres(404, { error: "pending invite not found" });
+  await audit(OWNER_ID, "person_invite_revoke", { invite_id: inviteId });
+  return jres(200, { invite_id: inviteId, revoked: true });
+}
+
+// Unauthenticated single-use invite redemption. Branches strictly on invite_kind:
+// - new_person: empty access_term_seconds -> expires_at = null (never); finite -> now + term; opens initial window.
+// - reentry: adds a session ONLY for an ACTIVE target_person_id (refuses removed OR lapsed),
+//   leaves threads, roles, expires_at, and windows UNCHANGED.
+async function redeemPersonInvite(req: Request) {
+  let body: any;
+  try { body = await req.json(); } catch { return jres(400, { error: "invalid JSON body" }); }
+  await authAttemptPrune("people_redeem");
+  const rawCode = typeof body?.code === "string" ? body.code.replace(/[^A-Za-z0-9]/g, "").toUpperCase() : "";
+  const codeHash = rawCode.length === PAIRING_CODE_LEN ? await sha256Hex(rawCode) : null;
+  const attempt = await reserveAuthAttempt("people_redeem", codeHash, REDEEM_BUDGET_PER_HOUR);
+  if (attempt === null) return jres(429, { error: "rate limit exceeded" }, { "Retry-After": "3600" });
+  if (!codeHash) return jres(422, { error: "invalid invite code" });
+  const deviceLabel = typeof body?.device_label === "string" ? body.device_label.trim().slice(0, 80) : null;
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  const invRows = await timedQuery(sql`
+    select invite_id, invite_kind, target_person_id, thread_ids, display_name, role,
+           access_term_seconds, invite_expires_at, redeemed_at, revoked_at, locked_at
+    from ${S("smith_person_invites")} where code_hash = ${codeHash} limit 1`, "people_invite_lookup");
+  if (!invRows.length) return jres(404, { error: "invite not found" });
+  const inv = invRows[0];
+  if (inv.locked_at) return jres(423, { error: "invite locked" });
+  if (inv.revoked_at || inv.redeemed_at || nowMs >= Date.parse(iso(inv.invite_expires_at))) {
+    return jres(410, { error: "invite expired, revoked, or already redeemed" });
+  }
+
+  const sessionToken = "sm_ppl_" + randomHexBytes(32);
+  const sessionHash = await sha256Hex(sessionToken);
+  const sessionId = "ses_" + ulid();
+  const sessionExpiresAt = new Date(nowMs + SESSION_MAX_MS).toISOString();
+
+  if (inv.invite_kind === "reentry") {
+    const pr = await timedQuery(sql`
+      select person_id, display_name, created_at, expires_at, wake_enabled, removed_at
+      from ${S("smith_people")} where person_id = ${inv.target_person_id} limit 1`, "people_reentry_lookup");
+    if (!pr.length) {
+      return jres(403, { error: "target person not found" });
+    }
+    const person = {
+      ...pr[0],
+      created_at: iso(pr[0].created_at),
+      expires_at: pr[0].expires_at ? iso(pr[0].expires_at) : null,
+      removed_at: pr[0].removed_at ? iso(pr[0].removed_at) : null,
+    };
+    if (!isPersonActive(person, nowMs)) {
+      return jres(403, { error: "lapsed or removed person cannot redeem a re-entry invite" });
+    }
+    try {
+      await timedQuery(sql.begin(async (tx: any) => {
+        const claimed = await tx`
+          update ${S("smith_person_invites")}
+          set redeemed_at = ${nowIso}::timestamptz, redeemed_by = ${person.person_id}
+          where invite_id = ${inv.invite_id} and redeemed_at is null and revoked_at is null
+          returning invite_id`;
+        if (!claimed.length) throw Object.assign(new Error("already_redeemed"), { status: 410 });
+        await tx`
+          insert into ${S("smith_person_sessions")} (session_id, person_id, token_hash, device_label, created_at, last_seen_at, expires_at)
+          values (${sessionId}, ${person.person_id}, ${sessionHash}, ${deviceLabel}, ${nowIso}::timestamptz, ${nowIso}::timestamptz, ${sessionExpiresAt}::timestamptz)`;
+        await tx`insert into ${S("smith_audit")} (actor, action, detail)
+          values (${person.person_id}, 'person_reentry_redeem', ${sql.json({ invite_id: inv.invite_id, session_id: sessionId })})`;
+      }), "people_reentry_tx", 3500);
+    } catch (e: any) {
+      if (e?.status === 410) return jres(410, { error: "invite already redeemed" });
+      throw e;
+    }
+    await releaseAuthAttempt(attempt);
+    return jres(200, {
+      person_id: person.person_id,
+      session_id: sessionId,
+      token: sessionToken,
+      display_name: person.display_name,
+      invite_kind: "reentry",
+      expires_at: person.expires_at,
+    });
+  }
+
+  // new_person branch: empty access_term_seconds => explicit never (expires_at = null)
+  const personId = "ppl_" + ulid();
+  const personExpiresAt = inv.access_term_seconds === null || inv.access_term_seconds === undefined
+    ? null
+    : new Date(nowMs + Number(inv.access_term_seconds) * 1000).toISOString();
+
+  try {
+    await timedQuery(sql.begin(async (tx: any) => {
+      await tx`
+        insert into ${S("smith_people")} (person_id, display_name, created_at, expires_at, wake_enabled)
+        values (${personId}, ${inv.display_name}, ${nowIso}::timestamptz, ${personExpiresAt}, true)`;
+      const claimed = await tx`
+        update ${S("smith_person_invites")}
+        set redeemed_at = ${nowIso}::timestamptz, redeemed_by = ${personId}
+        where invite_id = ${inv.invite_id} and redeemed_at is null and revoked_at is null
+        returning invite_id`;
+      if (!claimed.length) throw Object.assign(new Error("already_redeemed"), { status: 410 });
+      await tx`
+        insert into ${S("smith_person_access_windows")} (person_id, started_at, ended_at)
+        values (${personId}, ${nowIso}::timestamptz, null)`;
+      await tx`
+        insert into ${S("smith_person_sessions")} (session_id, person_id, token_hash, device_label, created_at, last_seen_at, expires_at)
+        values (${sessionId}, ${personId}, ${sessionHash}, ${deviceLabel}, ${nowIso}::timestamptz, ${nowIso}::timestamptz, ${sessionExpiresAt}::timestamptz)`;
+      for (const tid of (inv.thread_ids as string[])) {
+        await tx`
+          insert into ${S("smith_thread_people")} (thread_id, person_id, role, joined_at)
+          values (${tid}, ${personId}, ${inv.role}, ${nowIso}::timestamptz)`;
+      }
+      await tx`insert into ${S("smith_audit")} (actor, action, detail)
+        values (${personId}, 'person_invite_redeem', ${sql.json({ invite_id: inv.invite_id, session_id: sessionId, expires_at: personExpiresAt })})`;
+    }), "people_redeem_tx", 3500);
+  } catch (e: any) {
+    if (e?.status === 410) return jres(410, { error: "invite already redeemed" });
+    throw e;
+  }
+
+  await releaseAuthAttempt(attempt);
+  return jres(200, {
+    person_id: personId,
+    session_id: sessionId,
+    token: sessionToken,
+    display_name: inv.display_name,
+    invite_kind: "new_person",
+    expires_at: personExpiresAt,
+    thread_ids: inv.thread_ids,
+  });
+}
+
+async function ownerPersonTermAction(req: Request, auth: any, personId: string, mode: "extend" | "reset") {
+  const denied = requireOwner(auth);
+  if (denied) return denied;
+  let body: any;
+  try { body = await req.json(); } catch { return jres(400, { error: "invalid JSON body" }); }
+  const choice = validateAccessTermChoice({ access_term_seconds: body?.access_term_seconds, never_expires: body?.never_expires });
+  if (!choice.ok) return jres(422, { error: choice.error });
+  const rows = await timedQuery(sql`
+    select person_id, display_name, created_at, expires_at, wake_enabled, removed_at
+    from ${S("smith_people")} where person_id = ${personId} limit 1`, "people_get_one");
+  if (!rows.length) return jres(404, { error: "person not found" });
+  const p = {
+    ...rows[0],
+    created_at: iso(rows[0].created_at),
+    expires_at: rows[0].expires_at ? iso(rows[0].expires_at) : null,
+    removed_at: rows[0].removed_at ? iso(rows[0].removed_at) : null,
+  };
+  const upd = computeTermUpdate(p, Date.now(), mode, choice.access_term_seconds);
+  if (!upd.ok) return jres(422, { error: upd.error });
+  await timedQuery(sql`update ${S("smith_people")} set expires_at = ${upd.expires_at} where person_id = ${personId}`, "people_term_update");
+  await audit(OWNER_ID, `person_${mode}`, { person_id: personId, expires_at: upd.expires_at });
+  return jres(200, { person_id: personId, expires_at: upd.expires_at });
+}
+
+async function ownerRestorePerson(req: Request, auth: any, personId: string) {
+  const denied = requireOwner(auth);
+  if (denied) return denied;
+  let body: any;
+  try { body = await req.json(); } catch { return jres(400, { error: "invalid JSON body" }); }
+  const choice = validateAccessTermChoice({ access_term_seconds: body?.access_term_seconds, never_expires: body?.never_expires });
+  if (!choice.ok) return jres(422, { error: choice.error });
+  const rows = await timedQuery(sql`
+    select person_id, display_name, created_at, expires_at, wake_enabled, removed_at
+    from ${S("smith_people")} where person_id = ${personId} limit 1`, "people_get_one");
+  if (!rows.length) return jres(404, { error: "person not found" });
+  const p = {
+    ...rows[0],
+    created_at: iso(rows[0].created_at),
+    expires_at: rows[0].expires_at ? iso(rows[0].expires_at) : null,
+    removed_at: rows[0].removed_at ? iso(rows[0].removed_at) : null,
+  };
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const newExpires = choice.access_term_seconds === null ? null : new Date(nowMs + choice.access_term_seconds * 1000).toISOString();
+  const winRows = await timedQuery(sql`
+    select started_at, ended_at from ${S("smith_person_access_windows")}
+    where person_id = ${personId} order by started_at asc`, "people_windows_get");
+  const prevWins = winRows.map((w: any) => ({ started_at: iso(w.started_at), ended_at: w.ended_at ? iso(w.ended_at) : null }));
+  const restored = computeRestoreWindows(p, prevWins, nowMs, newExpires);
+  if (!restored.ok) {
+    return jres(p.removed_at !== null ? 403 : 422, { error: restored.error });
+  }
+  const closedAt = restored.windows[restored.windows.length - 2]?.ended_at ?? nowIso;
+  const openedAt = restored.windows[restored.windows.length - 1].started_at;
+  // v11: restore closes the lapsed window, opens a fresh window, AND revokes all prior sessions
+  // + pending re-entry invites in the same transaction so old/lost devices never regain access.
+  await timedQuery(sql.begin(async (tx: any) => {
+    await tx`update ${S("smith_person_access_windows")} set ended_at = ${closedAt}::timestamptz where person_id = ${personId} and ended_at is null`;
+    await tx`insert into ${S("smith_person_access_windows")} (person_id, started_at, ended_at) values (${personId}, ${openedAt}::timestamptz, null)`;
+    await tx`update ${S("smith_people")} set expires_at = ${newExpires} where person_id = ${personId}`;
+    await tx`update ${S("smith_person_sessions")} set revoked_at = ${nowIso}::timestamptz where person_id = ${personId} and revoked_at is null`;
+    await tx`update ${S("smith_person_invites")} set revoked_at = ${nowIso}::timestamptz where target_person_id = ${personId} and invite_kind = 'reentry' and revoked_at is null and redeemed_at is null`;
+    await tx`insert into ${S("smith_audit")} (actor, action, detail) values ('owner', 'person_restore', ${sql.json({ person_id: personId, closed_at: closedAt, opened_at: openedAt, expires_at: newExpires })})`;
+  }), "people_restore_tx", 3500);
+  return jres(200, { person_id: personId, expires_at: newExpires, windows: restored.windows, sessions_revoked: true });
+}
+
+async function ownerRemovePerson(auth: any, personId: string) {
+  const denied = requireOwner(auth);
+  if (denied) return denied;
+  const nowIso = new Date().toISOString();
+  const rows = await timedQuery(sql.begin(async (tx: any) => {
+    const r = await tx`update ${S("smith_people")} set removed_at = ${nowIso}::timestamptz where person_id = ${personId} and removed_at is null returning person_id`;
+    if (!r.length) return r;
+    await tx`update ${S("smith_person_sessions")} set revoked_at = ${nowIso}::timestamptz where person_id = ${personId} and revoked_at is null`;
+    await tx`update ${S("smith_person_invites")} set revoked_at = ${nowIso}::timestamptz where target_person_id = ${personId} and invite_kind = 'reentry' and revoked_at is null and redeemed_at is null`;
+    await tx`insert into ${S("smith_audit")} (actor, action, detail) values ('owner', 'person_remove', ${sql.json({ person_id: personId })})`;
+    return r;
+  }), "people_remove_tx", 3500);
+  if (!rows.length) return jres(404, { error: "active person not found" });
+  return jres(200, { person_id: personId, removed: true });
+}
+
+async function ownerRemoveThreadPerson(auth: any, threadId: string, personId: string) {
+  const denied = requireOwner(auth);
+  if (denied) return denied;
+  const rows = await timedQuery(sql`
+    update ${S("smith_thread_people")} set removed_at = now()
+    where thread_id = ${threadId} and person_id = ${personId} and removed_at is null
+    returning person_id`, "thread_person_remove");
+  if (!rows.length) return jres(404, { error: "thread membership not found" });
+  await audit(OWNER_ID, "thread_person_remove", { thread_id: threadId, person_id: personId });
+  return jres(200, { thread_id: threadId, person_id: personId, removed: true });
+}
+
+async function ownerSetPersonWake(req: Request, auth: any, personId: string) {
+  const denied = requireOwner(auth);
+  if (denied) return denied;
+  let body: any;
+  try { body = await req.json(); } catch { return jres(400, { error: "invalid JSON body" }); }
+  if (typeof body?.wake_enabled !== "boolean") return jres(422, { error: "wake_enabled must be a boolean" });
+  const rows = await timedQuery(sql`
+    update ${S("smith_people")} set wake_enabled = ${body.wake_enabled}
+    where person_id = ${personId} and removed_at is null returning person_id`, "people_wake_set");
+  if (!rows.length) return jres(404, { error: "active person not found" });
+  await audit(OWNER_ID, "person_wake_toggle", { person_id: personId, wake_enabled: body.wake_enabled });
+  return jres(200, { person_id: personId, wake_enabled: body.wake_enabled });
+}
+
+async function ownerRevokePersonSession(auth: any, personId: string, sessionId: string) {
+  const denied = requireOwner(auth);
+  if (denied) return denied;
+  const rows = await timedQuery(sql`
+    update ${S("smith_person_sessions")} set revoked_at = now()
+    where person_id = ${personId} and session_id = ${sessionId} and revoked_at is null
+    returning session_id`, "people_session_revoke");
+  if (!rows.length) return jres(404, { error: "active session not found" });
+  await audit(OWNER_ID, "person_session_revoke", { person_id: personId, session_id: sessionId });
+  return jres(200, { person_id: personId, session_id: sessionId, revoked: true });
+}
+
+async function ownerSignOutAllPersonSessions(auth: any, personId: string) {
+  const denied = requireOwner(auth);
+  if (denied) return denied;
+  const rows = await timedQuery(sql`
+    update ${S("smith_person_sessions")} set revoked_at = now()
+    where person_id = ${personId} and revoked_at is null returning session_id`, "people_signout_all");
+  await audit(OWNER_ID, "person_signout_all", { person_id: personId, revoked_count: rows.length });
+  return jres(200, { person_id: personId, revoked_count: rows.length });
+}
+
+async function loadPeopleSettings(): Promise<PeopleSettings> {
+  try {
+    const rows = await timedQuery(sql`
+      select member_wake_enabled, member_wake_per_hour
+      from ${S("smith_people_settings")} where singleton = true limit 1`, "people_settings_get");
+    if (rows.length) {
+      return {
+        member_wake_enabled: rows[0].member_wake_enabled !== false,
+        member_wake_per_hour: Number(rows[0].member_wake_per_hour ?? 20),
+      };
+    }
+  } catch { /* table absent or empty -> defaults */ }
+  return { member_wake_enabled: true, member_wake_per_hour: 20 };
+}
+
+async function recheckPersonLiveAccess(auth: any, threadId: string | null): Promise<Response | null> {
+  const rows = await timedQuery(sql`
+    select s.session_id, s.person_id, s.created_at as session_created_at,
+           s.last_seen_at, s.expires_at as session_expires_at, s.revoked_at as session_revoked_at,
+           p.display_name, p.created_at as person_created_at, p.expires_at as person_expires_at,
+           p.wake_enabled, p.removed_at as person_removed_at
+    from ${S("smith_person_sessions")} s
+    join ${S("smith_people")} p on p.person_id = s.person_id
+    where s.session_id = ${auth.sessionId} limit 1`, "person_live_recheck");
+  if (!rows.length) return jres(401, { error: "unauthorized" });
+  const r = rows[0];
+  const nowMs = Date.now();
+  const session: PersonSession = {
+    session_id: r.session_id,
+    person_id: r.person_id,
+    created_at: iso(r.session_created_at),
+    last_seen_at: iso(r.last_seen_at),
+    expires_at: iso(r.session_expires_at),
+    revoked_at: r.session_revoked_at ? iso(r.session_revoked_at) : null,
+  };
+  const person: PersonRecord = {
+    person_id: r.person_id,
+    display_name: r.display_name,
+    created_at: iso(r.person_created_at),
+    expires_at: r.person_expires_at ? iso(r.person_expires_at) : null,
+    wake_enabled: r.wake_enabled !== false,
+    removed_at: r.person_removed_at ? iso(r.person_removed_at) : null,
+  };
+  if (!isSessionValid(session, nowMs) || !isPersonActive(person, nowMs)) {
+    return jres(401, { error: "unauthorized" });
+  }
+  auth.expiresAt = person.expires_at;
+  auth.person = person;
+  auth.session = session;
+  if (threadId) {
+    const tm = await getPersonThreadMembership(auth.personId, threadId);
+    if (!tm || tm.removed_at !== null) {
+      return jres(403, { error: "thread not found or you are not a member" });
+    }
+  }
+  return null;
+}
+
+async function ownerGetPeopleSettings(auth: any) {
+  const denied = requireOwner(auth);
+  if (denied) return denied;
+  return jres(200, await loadPeopleSettings());
+}
+
+async function ownerPatchPeopleSettings(req: Request, auth: any) {
+  const denied = requireOwner(auth);
+  if (denied) return denied;
+  let body: any;
+  try { body = await req.json(); } catch { return jres(400, { error: "invalid JSON body" }); }
+  const cur = await loadPeopleSettings();
+  const nextWake = body?.member_wake_enabled !== undefined ? body.member_wake_enabled : cur.member_wake_enabled;
+  const nextPerHour = body?.member_wake_per_hour !== undefined ? body.member_wake_per_hour : cur.member_wake_per_hour;
+  if (typeof nextWake !== "boolean") return jres(422, { error: "member_wake_enabled must be a boolean" });
+  if (!Number.isInteger(nextPerHour) || nextPerHour < 0 || nextPerHour > 1000) {
+    return jres(422, { error: "member_wake_per_hour must be an integer between 0 and 1000" });
+  }
+  await timedQuery(sql`
+    insert into ${S("smith_people_settings")} (singleton, member_wake_enabled, member_wake_per_hour, updated_at)
+    values (true, ${nextWake}, ${nextPerHour}, now())
+    on conflict (singleton) do update
+      set member_wake_enabled = excluded.member_wake_enabled,
+          member_wake_per_hour = excluded.member_wake_per_hour,
+          updated_at = now()`, "people_settings_set");
+  await audit(OWNER_ID, "people_settings_update", { member_wake_enabled: nextWake, member_wake_per_hour: nextPerHour });
+  return jres(200, { member_wake_enabled: nextWake, member_wake_per_hour: nextPerHour });
+}
+
+async function ownerListPeople(auth: any) {
+  const denied = requireOwner(auth);
+  if (denied) return denied;
+  const nowMs = Date.now();
+  const [pRows, mRows, sRows, iRows, settings] = await Promise.all([
+    timedQuery(sql`
+      select person_id, display_name, created_at, expires_at, wake_enabled, removed_at
+      from ${S("smith_people")} order by created_at desc`, "people_list_people"),
+    timedQuery(sql`
+      select thread_id, person_id, role, joined_at
+      from ${S("smith_thread_people")} where removed_at is null order by joined_at asc`, "people_list_memberships"),
+    timedQuery(sql`
+      select session_id, person_id, device_label, created_at, last_seen_at, expires_at
+      from ${S("smith_person_sessions")} where revoked_at is null and expires_at > now() order by last_seen_at desc`, "people_list_sessions"),
+    timedQuery(sql`
+      select invite_id, invite_kind, target_person_id, thread_ids, display_name, role, access_term_seconds, invite_expires_at, created_at
+      from ${S("smith_person_invites")}
+      where redeemed_at is null and revoked_at is null and locked_at is null and invite_expires_at > now()
+      order by created_at desc`, "people_list_invites"),
+    loadPeopleSettings(),
+  ]);
+  const memByP = new Map<string, any[]>();
+  for (const m of mRows) {
+    const arr = memByP.get(m.person_id) ?? [];
+    arr.push({ thread_id: m.thread_id, role: m.role, joined_at: iso(m.joined_at) });
+    memByP.set(m.person_id, arr);
+  }
+  const sesByP = new Map<string, any[]>();
+  for (const s of sRows) {
+    const arr = sesByP.get(s.person_id) ?? [];
+    arr.push({
+      session_id: s.session_id,
+      device_label: s.device_label || "Browser",
+      created_at: iso(s.created_at),
+      last_seen_at: iso(s.last_seen_at),
+      expires_at: iso(s.expires_at),
+    });
+    sesByP.set(s.person_id, arr);
+  }
+  const people = pRows.map((r: any) => {
+    const exp = r.expires_at ? iso(r.expires_at) : null;
+    const rem = r.removed_at ? iso(r.removed_at) : null;
+    const status = rem ? "removed" : (exp && Date.parse(exp) <= nowMs ? "lapsed" : "active");
+    return {
+      person_id: r.person_id,
+      display_name: r.display_name,
+      status,
+      created_at: iso(r.created_at),
+      expires_at: exp,
+      wake_enabled: Boolean(r.wake_enabled),
+      removed_at: rem,
+      threads: memByP.get(r.person_id) ?? [],
+      sessions: sesByP.get(r.person_id) ?? [],
+    };
+  });
+  const invites = iRows.map((r: any) => ({
+    invite_id: r.invite_id,
+    invite_kind: r.invite_kind,
+    target_person_id: r.target_person_id ?? null,
+    thread_ids: Array.isArray(r.thread_ids) ? r.thread_ids : [],
+    display_name: r.display_name,
+    role: r.role ?? null,
+    access_term_seconds: r.access_term_seconds !== null && r.access_term_seconds !== undefined ? Number(r.access_term_seconds) : null,
+    invite_expires_at: iso(r.invite_expires_at),
+    created_at: iso(r.created_at),
+  }));
+  return jres(200, { people, invites, settings });
+}
+
+async function personMe(auth: any) {
+  if (auth.kind !== "person") return jres(403, { error: "person token required" });
+  const mRows = await timedQuery(sql`
+    select thread_id, role, joined_at from ${S("smith_thread_people")}
+    where person_id = ${auth.personId} and removed_at is null order by joined_at asc`, "person_me_threads");
+  let audioProcessorReady = false;
+  if (AUDIO_PROCESSOR_AGENT) {
+    try {
+      const ar = await timedQuery(sql`
+        select 1 from ${S("smith_agents")}
+        where agent_id = ${AUDIO_PROCESSOR_AGENT} and revoked_at is null and token_hash is not null limit 1`, "person_me_audio_proc");
+      audioProcessorReady = ar.length > 0;
+    } catch { /* ignore */ }
+  }
+  return jres(200, {
+    person_id: auth.personId,
+    display_name: auth.displayName,
+    expires_at: auth.expiresAt,
+    wake_enabled: auth.wakeEnabled,
+    session_id: auth.sessionId,
+    audio_processor_ready: audioProcessorReady,
+    threads: mRows.map((r: any) => ({ thread_id: r.thread_id, role: r.role, joined_at: iso(r.joined_at) })),
+  });
+}
+
+// Strict deny-by-default allowlist for person (sm_ppl_) tokens.
+// Every other route (including /v1/owner/*, /v1/agents/*, /v1/pairings,
+// thread creation/mutation, /v1/activity, peek, unacked) is refused (403).
+function isPersonRouteAllowed(method: string, path: string, reqUrl: string): boolean {
+  if (path === "/v1/people/me" && method === "GET") return true;
+  if (path === "/v1/threads" && method === "GET") return true;
+  if (method === "GET" && /^\/v1\/threads\/[^/]+\/feed$/.test(path)) return true;
+  if (method === "GET" && /^\/v1\/threads\/[^/]+\/avatar$/.test(path)) return true;
+  if (method === "PUT" && /^\/v1\/threads\/[^/]+\/read$/.test(path)) return true;
+  if (path === "/v1/messages" && method === "GET") {
+    const u = new URL(reqUrl);
+    if (u.searchParams.has("peek") || u.searchParams.has("unacked")) return false;
+    return true;
+  }
+  if (path === "/v1/messages" && method === "POST") return true;
+  if (method === "DELETE" && /^\/v1\/messages\/[^/]+$/.test(path)) return true;
+  if (path === "/v1/attachments" && method === "POST") return true;
+  if ((method === "GET" || method === "DELETE") && /^\/v1\/attachments\/[^/]+$/.test(path)) return true;
+  if (path === "/v1/receipts" && method === "POST") return true;
+  if ((method === "GET" || method === "PUT") && /^\/v1\/messages\/[^/]+\/reactions$/.test(path)) return true;
+  if (method === "DELETE" && /^\/v1\/messages\/[^/]+\/reactions\/[^/]+$/.test(path)) return true;
+  return false;
+}
+
 // ---- router -----------------------------------------------------------------
 async function route(req, arrivedAt) {
   let path = new URL(req.url).pathname;
@@ -2816,12 +3631,18 @@ async function route(req, arrivedAt) {
     state: null,
     ident: "unknown"
   };
-  // Pairing redeem and owner claim are the only unauthenticated routes: the
-  // code / setup key is the credential. Brute-force budgets are enforced
-  // globally per instance inside each handler (never on X-Forwarded-For).
+  // Pairing redeem, people invite redeem, and owner claim are the only unauthenticated routes:
+  // the code / setup key is the credential. Brute-force budgets are enforced globally.
   if (path === "/v1/pairings/redeem" && req.method === "POST") {
     return {
       res: await redeemPairing(req),
+      state: null,
+      ident: "unknown"
+    };
+  }
+  if (path === "/v1/people/redeem" && req.method === "POST") {
+    return {
+      res: await redeemPersonInvite(req),
       state: null,
       ident: "unknown"
     };
@@ -2834,7 +3655,7 @@ async function route(req, arrivedAt) {
     };
   }
   // Smith credential classes, resolved in order: sm_own_ -> owner, sm_agt_ ->
-  // bound agent, else the legacy bus token (+ optional X-Agent-Id), else 401.
+  // bound agent, sm_ppl_ -> person session, else the legacy bus token (+ optional X-Agent-Id), else 401.
   // A recognized sm_ prefix that fails its lookup never falls through to legacy.
   // The rate limiter runs BEFORE the auth check: failed-auth traffic counts
   // against the fixed 'unauthenticated' bucket instead of skipping the
@@ -2858,10 +3679,37 @@ async function route(req, arrivedAt) {
       state,
       ident: rateIdentity(auth)
     });
+  // Deny-by-default route allowlist for person tokens (Slice 3).
+  if (auth.kind === "person" && !isPersonRouteAllowed(req.method, path, req.url)) {
+    return done(jres(403, { error: "route not permitted for person tokens" }));
+  }
+  if (path === "/v1/people/me" && req.method === "GET") return done(await personMe(auth));
+  if (path === "/v1/owner/people" && req.method === "GET") return done(await ownerListPeople(auth));
+  if (path === "/v1/owner/people/settings" && req.method === "GET") return done(await ownerGetPeopleSettings(auth));
+  if (path === "/v1/owner/people/settings" && req.method === "PATCH") return done(await ownerPatchPeopleSettings(req, auth));
   if (path === "/v1/messages" && req.method === "POST") return done(await postMessage(req, auth));
   if (path === "/v1/messages" && req.method === "GET") return done(await getMessages(req, arrivedAt, auth));
   const delMsg = req.method === "DELETE" ? /^\/v1\/messages\/([^/]+)$/.exec(path) : null;
   if (delMsg) return done(await deleteMessage(auth, decodeURIComponent(delMsg[1])));
+  // People Slice 2 owner routes
+  if (path === "/v1/owner/people/invites" && req.method === "POST") return done(await ownerCreatePersonInvite(req, auth));
+  const mRevInv = req.method === "DELETE" ? /^\/v1\/owner\/people\/invites\/([^/]+)$/.exec(path) : null;
+  if (mRevInv) return done(await ownerRevokePersonInvite(auth, decodeURIComponent(mRevInv[1])));
+  const mPplAct = req.method === "POST" ? /^\/v1\/owner\/people\/([^/]+)\/(extend|reset|restore|signout-all)$/.exec(path) : null;
+  if (mPplAct) {
+    const pid = decodeURIComponent(mPplAct[1]);
+    if (mPplAct[2] === "extend" || mPplAct[2] === "reset") return done(await ownerPersonTermAction(req, auth, pid, mPplAct[2]));
+    if (mPplAct[2] === "restore") return done(await ownerRestorePerson(req, auth, pid));
+    return done(await ownerSignOutAllPersonSessions(auth, pid));
+  }
+  const mPplWake = req.method === "PATCH" ? /^\/v1\/owner\/people\/([^/]+)\/wake$/.exec(path) : null;
+  if (mPplWake) return done(await ownerSetPersonWake(req, auth, decodeURIComponent(mPplWake[1])));
+  const mPplSes = req.method === "DELETE" ? /^\/v1\/owner\/people\/([^/]+)\/sessions\/([^/]+)$/.exec(path) : null;
+  if (mPplSes) return done(await ownerRevokePersonSession(auth, decodeURIComponent(mPplSes[1]), decodeURIComponent(mPplSes[2])));
+  const mPplRm = req.method === "DELETE" ? /^\/v1\/owner\/people\/([^/]+)$/.exec(path) : null;
+  if (mPplRm) return done(await ownerRemovePerson(auth, decodeURIComponent(mPplRm[1])));
+  const mThrPplRm = req.method === "DELETE" ? /^\/v1\/owner\/threads\/([^/]+)\/people\/([^/]+)$/.exec(path) : null;
+  if (mThrPplRm) return done(await ownerRemoveThreadPerson(auth, decodeURIComponent(mThrPplRm[1]), decodeURIComponent(mThrPplRm[2])));
   if (path === "/v1/receipts" && req.method === "POST") return done(await postReceipt(req, auth));
   if (path === "/v1/threads" && req.method === "GET") {
     // Same path, class-dispatched: legacy keeps the exact v1.1 shape and
@@ -2915,6 +3763,22 @@ async function route(req, arrivedAt) {
   if (segs[0] === "v1" && segs[1] === "threads" && segs.length >= 3) {
     const tid = segs[2];
     if (segs.length === 4 && segs[3] === "feed" && req.method === "GET") return done(await threadFeed(req, auth, tid));
+    if (segs.length === 4 && segs[3] === "read" && req.method === "PUT") {
+      if (auth.kind !== "person") return done(jres(403, { error: "person token required" }));
+      const denied = await threadAccess(auth, tid);
+      if (denied) return done(denied);
+      await timedQuery(sql`
+        insert into ${T("receipts")} (message_id, agent, status, at)
+        select m.id, ${auth.personId}, 'received', now()
+        from ${T("messages")} m
+        where m.thread_id = ${tid}
+          and m.type <> 'reaction'
+          and m.from_agent <> ${auth.personId}
+          and ${personWindowFilterSql(auth.personId, auth.expiresAt, sql`m`)}
+          and not exists (select 1 from ${T("receipts")} r where r.message_id = m.id and r.agent = ${auth.personId})
+        on conflict (message_id, agent) do nothing`, "person_read_mark");
+      return done(jres(200, { thread_id: tid, read: true }));
+    }
     if (segs.length === 4 && segs[3] === "members" && req.method === "POST") return done(await addMember(req, auth, tid));
     if (segs.length === 3 && req.method === "PATCH") return done(await renameThread(req, auth, tid));
   }
@@ -3073,7 +3937,7 @@ async function wakeUnread(agentId) {
     join ${S("smith_wake_hooks")} h on h.agent_id = ${agentId}
     where (m.to_agent = ${agentId} or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', ${agentId})) and m.from_agent <> ${agentId}
       and not (m.type = 'reaction' and coalesce(m.metadata->'wake', 'false'::jsonb) <> 'true'::jsonb)
-      and not ((m.metadata ? 'transcript_for') and coalesce(m.metadata->'wake', 'true'::jsonb) = 'false'::jsonb)
+      and coalesce(m.metadata->'wake', 'true'::jsonb) <> 'false'::jsonb
       and m.created_at > coalesce(h.last_poll_at, h.updated_at)`, "wake_unread");
   return r[0].n;
 }
@@ -3413,17 +4277,17 @@ async function agentUnreadState(agentId) {
       (select count(*)::int from ${T("messages")} m join ${S("smith_thread_members")} tm on tm.thread_id = m.thread_id and tm.agent_id = ${agentId} and tm.legacy_unverified = false and coalesce((m.metadata->>'transcript_effective_at')::timestamptz, m.created_at) >= tm.added_at, base
         where (m.to_agent = ${agentId} or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', ${agentId})) and m.from_agent <> ${agentId}
           and not (m.type = 'reaction' and coalesce(m.metadata->'wake', 'false'::jsonb) <> 'true'::jsonb)
-          and not ((m.metadata ? 'transcript_for') and coalesce(m.metadata->'wake', 'true'::jsonb) = 'false'::jsonb)
+          and coalesce(m.metadata->'wake', 'true'::jsonb) <> 'false'::jsonb
           and m.created_at > base.since) as unread,
       (select extract(epoch from now() - min(m.created_at))::int from ${T("messages")} m join ${S("smith_thread_members")} tm on tm.thread_id = m.thread_id and tm.agent_id = ${agentId} and tm.legacy_unverified = false and coalesce((m.metadata->>'transcript_effective_at')::timestamptz, m.created_at) >= tm.added_at, base
         where (m.to_agent = ${agentId} or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', ${agentId})) and m.from_agent <> ${agentId}
           and not (m.type = 'reaction' and coalesce(m.metadata->'wake', 'false'::jsonb) <> 'true'::jsonb)
-          and not ((m.metadata ? 'transcript_for') and coalesce(m.metadata->'wake', 'true'::jsonb) = 'false'::jsonb)
+          and coalesce(m.metadata->'wake', 'true'::jsonb) <> 'false'::jsonb
           and m.created_at > base.since) as oldest_age_s,
       (select m.id from ${T("messages")} m join ${S("smith_thread_members")} tm on tm.thread_id = m.thread_id and tm.agent_id = ${agentId} and tm.legacy_unverified = false and coalesce((m.metadata->>'transcript_effective_at')::timestamptz, m.created_at) >= tm.added_at
         where (m.to_agent = ${agentId} or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', ${agentId})) and m.from_agent <> ${agentId}
           and not (m.type = 'reaction' and coalesce(m.metadata->'wake', 'false'::jsonb) <> 'true'::jsonb)
-          and not ((m.metadata ? 'transcript_for') and coalesce(m.metadata->'wake', 'true'::jsonb) = 'false'::jsonb)
+          and coalesce(m.metadata->'wake', 'true'::jsonb) <> 'false'::jsonb
         order by m.created_at desc, m.id desc limit 1) as newest_id`, "agent_unread_state");
   return r[0];
 }
@@ -3437,7 +4301,7 @@ async function unreadStatesFor(ids) {
     left join ${T("messages")} m on m.thread_id = tm.thread_id and coalesce((m.metadata->>'transcript_effective_at')::timestamptz, m.created_at) >= tm.added_at and m.from_agent <> a.agent_id
       and (m.to_agent = a.agent_id or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', a.agent_id))
       and not (m.type = 'reaction' and coalesce(m.metadata->'wake', 'false'::jsonb) <> 'true'::jsonb)
-      and not ((m.metadata ? 'transcript_for') and coalesce(m.metadata->'wake', 'true'::jsonb) = 'false'::jsonb)
+      and coalesce(m.metadata->'wake', 'true'::jsonb) <> 'false'::jsonb
       and m.created_at > coalesce(c.acked_at, h.last_poll_at, a.created_at)
     where a.agent_id = any(${ids}) group by a.agent_id`, "unread_states");
   return new Map(rows.map((r)=>[r.agent_id, r]));
@@ -3457,7 +4321,7 @@ async function peekMessages(auth) {
       from ${T("messages")} m join ${S("smith_thread_members")} tm on tm.thread_id = m.thread_id and tm.agent_id = ${auth.agentId} and tm.legacy_unverified = false and coalesce((m.metadata->>'transcript_effective_at')::timestamptz, m.created_at) >= tm.added_at
       where (m.to_agent = ${auth.agentId} or m.to_agent = '*' or jsonb_exists(m.metadata->'mentions', ${auth.agentId})) and m.from_agent <> ${auth.agentId}
         and not (m.type = 'reaction' and coalesce(m.metadata->'wake', 'false'::jsonb) <> 'true'::jsonb)
-        and not ((m.metadata ? 'transcript_for') and coalesce(m.metadata->'wake', 'true'::jsonb) = 'false'::jsonb)
+        and coalesce(m.metadata->'wake', 'true'::jsonb) <> 'false'::jsonb
         and m.created_at > coalesce((select coalesce(c.acked_at, h.last_poll_at, a.created_at) from ${S("smith_agents")} a left join ${S("smith_agent_cursor")} c on c.agent_id = a.agent_id left join ${S("smith_wake_hooks")} h on h.agent_id = a.agent_id where a.agent_id = ${auth.agentId}), 'epoch'::timestamptz)
         and m.thread_id not like 'th_wakecheck_%'
       group by m.thread_id order by min(m.created_at) asc limit 50`, "peek_threads");
@@ -3749,9 +4613,11 @@ if (!TEST_NO_SERVE) Deno.serve(async (req)=>{
   return res;
 });
 
-export function __setTestOverrides(opts: { sql?: any; audioProcessor?: string }) {
+let __testWakeSpy: ((info: { threadId: string; from: string; to: string }) => void) | null = null;
+export function __setTestOverrides(opts: { sql?: any; audioProcessor?: string; onWake?: ((info: { threadId: string; from: string; to: string }) => void) | null }) {
   if (!TEST_NO_SERVE) throw new Error("__setTestOverrides requires SMITH_TEST_NO_SERVE=1");
   if ("sql" in opts) sql = opts.sql;
   if ("audioProcessor" in opts) AUDIO_PROCESSOR_AGENT = (opts.audioProcessor ?? "").trim();
+  if ("onWake" in opts) __testWakeSpy = opts.onWake ?? null;
 }
-export { route, attachmentMime, validAttachmentName, isAudioMime, audioFetchDenied, runTranscriptSweep };
+export { route, attachmentMime, validAttachmentName, isAudioMime, audioFetchDenied, runTranscriptSweep, wakeUnread, agentUnreadState, unreadStatesFor };

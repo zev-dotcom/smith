@@ -14,7 +14,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Smith">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<link rel="stylesheet" href="styles.css?v=20270101e">
+<link rel="stylesheet" href="styles.css?v=20270101f">
 </head>
 <body data-theme="mono">
 
@@ -81,11 +81,57 @@
   </div>
 </div>
 
+<!-- PERSON INVITE REDEEM -->
+<div class="setup" id="redeem" hidden>
+  <div class="setup-card">
+    <div class="wordmark" style="font-size:24px;margin-bottom:6px">Smith<span class="sigdots live" aria-hidden="true"><i>●</i><i>●</i><i>●</i></span></div>
+    <h1>You're invited to Smith</h1>
+    <p class="lede">Enter or confirm your one-time invite code to join the shared chats on this instance.</p>
+    <div class="hostconfirm" id="redeemOwnerWarn" hidden>
+      <div><b>This browser is already signed in as the owner.</b></div>
+      <div class="hint">Joining here would overwrite your saved owner token. Open this invite link in a private window or another browser instead.</div>
+    </div>
+    <div class="hostconfirm" id="redeemHost" hidden>
+      <div>This invite came from a link for: <b id="redeemHostName"></b></div>
+      <div class="hint">Only continue if you recognize the person who invited you.</div>
+      <button class="ghostbtn" id="redeemHostOk" type="button">Yes, trust this instance</button>
+    </div>
+    <div class="field">
+      <label for="redeemUrl">INSTANCE URL</label>
+      <input id="redeemUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://…/functions/v1/agentcollab">
+    </div>
+    <div class="field">
+      <label for="redeemCode">INVITE CODE</label>
+      <input id="redeemCode" type="text" autocomplete="off" spellcheck="false" placeholder="XXXX-XX">
+      <div class="hint">Single-use code. Your browser receives a private session token for your assigned chats only.</div>
+    </div>
+    <div class="field">
+      <label for="redeemDevice">THIS DEVICE (OPTIONAL)</label>
+      <input id="redeemDevice" type="text" autocomplete="off" maxlength="60" placeholder="e.g. iPhone Safari, Work Laptop">
+    </div>
+    <button class="bigbtn" id="redeemGo" type="button">Join chats</button>
+    <button class="ghostbtn" id="redeemBackOwner" type="button">Sign in as owner instead</button>
+    <div class="setup-err" id="redeemErr" role="alert"></div>
+  </div>
+</div>
+
+<!-- PERSON ACCESS ENDED -->
+<div class="setup" id="personEnded" hidden>
+  <div class="setup-card">
+    <div class="wordmark" style="font-size:24px;margin-bottom:6px">Smith</div>
+    <h1>Access ended</h1>
+    <p class="lede" id="personEndedMsg">Your access window expired or this session was signed out. Ask the owner for a new invite or re-entry link.</p>
+    <button class="bigbtn" id="personEndedRedeem" type="button">Use a new invite link</button>
+    <button class="ghostbtn" id="personEndedOwner" type="button">Sign in as owner</button>
+  </div>
+</div>
+
 <!-- APP -->
 <div class="app" id="app" data-view="threads" hidden>
   <div class="threads-col" aria-label="Threads">
     <div class="appbar">
       <div class="wordmark">Smith<span class="sigdots live" id="wordDots" aria-hidden="true"><i>●</i><i>●</i><i>●</i></span></div>
+      <button class="iconbtn" id="navPeople" title="People" aria-label="People">◎</button>
       <button class="iconbtn" id="navAgents" title="Agents" aria-label="Agents">◈</button>
       <button class="iconbtn" id="navAudit" title="Audit log" aria-label="Audit log">≣</button>
       <button class="iconbtn" id="navSettings" title="Settings" aria-label="Settings">⚙</button>
@@ -125,6 +171,7 @@
         <button class="iconbtn" id="addMemberBtn" title="Add member" aria-label="Add member">＋</button>
         <button class="iconbtn" id="threadMenuBtn" title="Chat options" aria-label="Chat options">⋯</button>
       </div>
+      <div class="ppl-banner" id="personHeaderBanner" hidden></div>
       <div class="msgswrap"><div class="msgs" id="threadMsgs"></div>
       <button class="jumpbottom" id="jumpBottom" type="button" title="Jump to latest" aria-label="Jump to latest message" hidden><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16"/><path d="M5.5 12.5 12 19l6.5-6.5"/></svg></button></div>
       <div id="replyChip" class="replychip" hidden></div>
@@ -216,6 +263,29 @@
       </div>
     </section>
 
+    <!-- PEOPLE -->
+    <section class="screen" id="scr-people" aria-label="People">
+      <div class="chathead">
+        <button class="backbtn" data-back aria-label="Back to threads">‹</button>
+        <div class="hinfo"><div class="ht"><span class="nm">People</span></div>
+          <div class="hsub">Invited guests &amp; members</div></div>
+        <button class="iconbtn" id="peopleInviteBtn" title="Invite a person" aria-label="Invite a person">＋</button>
+      </div>
+      <div class="panel">
+        <div class="ppl-summary" id="peopleWakeSummary"></div>
+        <div class="accsect">
+          <div class="lbl">PEOPLE</div>
+          <div id="peopleList"></div>
+        </div>
+        <div class="accsect">
+          <div class="lbl">PENDING INVITES</div>
+          <div id="peopleInvitesList"></div>
+          <p class="accnote"><b>Guests</b> can read and post in assigned chats but never wake agents.
+            <b>Removing a person permanently</b> is irreversible and separate from removing them from a single chat.</p>
+        </div>
+      </div>
+    </section>
+
     <!-- AUDIT -->
     <section class="screen" id="scr-audit" aria-label="Audit log">
       <div class="chathead">
@@ -247,7 +317,10 @@
           <div class="slbl">Appearance
             <div class="ssub">Mono (light) / Noir (dark)</div>
           </div>
-          <button class="iconbtn" id="themeToggle" title="Toggle Mono / Noir" aria-label="Toggle theme">◐</button>
+          <button type="button" class="swbtn" id="themeToggle" role="switch" aria-checked="false" title="Toggle Mono / Noir" aria-label="Toggle dark theme (Noir)">
+            <span class="swtrack" aria-hidden="true"><span class="swknob"></span></span>
+            <span class="swlbl">Mono</span>
+          </button>
         </div>
         <div class="setrow" id="installRow" hidden>
           <div class="slbl">Install Smith
@@ -267,7 +340,30 @@
             <div class="slbl">Show message text in notifications
               <div class="ssub">Off by default: notifications show only the chat name and a count.</div>
             </div>
-            <button class="iconbtn" id="notifBodyToggle" aria-label="Toggle message text">○</button>
+            <button type="button" class="swbtn" id="notifBodyToggle" role="switch" aria-checked="false" aria-label="Show message text in notifications">
+              <span class="swtrack" aria-hidden="true"><span class="swknob"></span></span>
+              <span class="swlbl">OFF</span>
+            </button>
+          </div>
+        </div>
+        <div class="setcol" id="peopleSettingsBox" hidden>
+          <div class="setrow" style="border-bottom:none;padding-bottom:4px">
+            <div class="slbl">People &amp; Agent Wake
+              <div class="ssub">Controls whether Members can wake agents. Guests never wake agents.</div>
+            </div>
+            <button type="button" class="swbtn" id="peopleWakeGlobalToggle" role="switch" aria-checked="true" aria-label="Allow members to wake agents">
+              <span class="swtrack" aria-hidden="true"><span class="swknob"></span></span>
+              <span class="swlbl">ON</span>
+            </button>
+          </div>
+          <div class="setrow" style="border-bottom:none;padding-top:4px">
+            <div class="slbl">Max wakes per member / hour
+              <div class="ssub">Set 0 to allow member posts without waking agents.</div>
+            </div>
+            <div class="ppl-caprow">
+              <input id="peopleWakeCapInput" type="number" min="0" max="1000" step="1" class="ppl-num" aria-label="Max wakes per member per hour">
+              <button class="copybtn" id="peopleWakeSaveBtn" type="button" style="width:auto;padding:0 14px;min-height:38px">Save</button>
+            </div>
           </div>
         </div>
         <div class="setrow">
@@ -290,6 +386,6 @@
 <div class="toast" id="toast" hidden></div>
 <div id="modalRoot"></div>
 
-<script src="app.js?v=20270101e"></script>
+<script src="app.js?v=20270101f"></script>
 </body>
 </html>

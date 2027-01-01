@@ -614,3 +614,80 @@ button,[role="button"],.trow,.reactbtn,.cbtn,.sendbtn,.iconbtn,.backbtn,.att-thu
 .sheettext{margin:0;padding:0 8px 6px;font-size:.92rem;line-height:1.45;color:var(--ink)}
 a.sheettext{color:var(--red);font-weight:600}
 .sheetbtn.go{text-align:center;font-weight:700;background:var(--ink);color:var(--bg)}
+
+/* ============ PEOPLE UI (Slice 4) ============ */
+.ppl-banner{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;flex-shrink:0;
+  padding:8px 16px;background:var(--sys-bg);border-bottom:1px solid var(--line);font-size:12.5px;color:var(--ink2)}
+.ppl-banner-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.ppl-banner-hint{font-size:12px;color:var(--ink3)}
+.ppl-summary{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  padding:12px 14px;margin-bottom:16px;background:var(--bg2);border:1px solid var(--line);border-radius:14px;font-size:13px;color:var(--ink2)}
+.ppl-summary b{color:var(--ink)}
+.ppl-summary-btn{min-height:36px;padding:0 12px;border-radius:999px;border:1px solid var(--line);
+  background:var(--bg);color:var(--ink);font-size:12.5px;font-weight:600;cursor:pointer}
+.ppl-card{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;
+  padding:12px 14px;background:var(--bg2);border:1px solid var(--line);border-radius:14px;margin-bottom:10px}
+.ppl-card-main{min-width:0;flex:1}
+.ppl-name-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px}
+.ppl-name{font-size:14.5px;font-weight:700;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ppl-meta{font-size:12.5px;color:var(--ink3);line-height:1.45;word-break:break-word}
+.ppl-pill{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:700;
+  background:var(--pill-bg);color:var(--ink2);letter-spacing:.01em}
+.ppl-pill.member{background:var(--ink);color:var(--bg)}
+.ppl-pill.lapsed{border:1px solid var(--danger);background:transparent;color:var(--danger)}
+.ppl-pill.removed{opacity:.6;text-decoration:line-through}
+.ppl-pill.muted{opacity:.72}
+.ppl-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.ppl-btn{min-height:38px;padding:0 12px;border-radius:10px;border:1px solid var(--line);
+  background:var(--bg);color:var(--ink);font-size:13px;font-weight:600;cursor:pointer}
+.ppl-btn.primary{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.ppl-btn.danger{border-color:var(--danger);color:var(--danger);background:transparent}
+.ppl-btn:disabled,.bigbtn:disabled{opacity:.42;cursor:not-allowed}
+.ppl-empty{padding:16px 14px;border:1px dashed var(--line);border-radius:14px;font-size:13px;color:var(--ink3);text-align:center}
+.ppl-caprow{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.ppl-num{width:76px;min-height:38px;border:1.5px solid var(--line);border-radius:10px;background:var(--bg);
+  color:var(--ink);padding:0 10px;font-size:14px;text-align:center}
+.ppl-msect{margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--line)}
+.ppl-msect:last-child{margin-bottom:0;padding-bottom:0;border-bottom:none}
+.ppl-mlbl{font-size:11.5px;font-weight:800;letter-spacing:.08em;color:var(--ink3);margin-bottom:8px;text-transform:uppercase}
+.ppl-tcheck{display:flex;align-items:center;gap:10px;min-height:40px;padding:4px 0;font-size:14px;color:var(--ink);cursor:pointer}
+.ppl-tcheck input{width:18px;height:18px;accent-color:var(--ink);flex-shrink:0}
+.ppl-radio-row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.ppl-radio-opt{flex:1;min-width:120px;display:flex;align-items:center;gap:8px;min-height:44px;padding:8px 12px;
+  border:1.5px solid var(--line);border-radius:12px;background:var(--bg);font-size:13.5px;font-weight:600;cursor:pointer}
+.ppl-radio-opt input{accent-color:var(--ink)}
+.ppl-linkbox{padding:10px 12px;border-radius:12px;background:var(--sys-bg);border:1px solid var(--line);
+  font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.45;word-break:break-all;color:var(--ink);margin-bottom:10px}
+.ppl-subrow{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid var(--line);font-size:13px}
+.ppl-subrow:last-child{border-bottom:none}
+.ppl-btnbar{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.ppl-warn{font-size:12.5px;color:var(--danger);line-height:1.45;margin-top:6px}
+.ppl-note{font-size:12.5px;color:var(--ink3);line-height:1.45;margin-top:4px}
+
+/* Settings pill switch with visible track + state label */
+.swbtn{display:inline-flex;align-items:center;gap:8px;min-height:var(--tap);padding:4px 2px 4px 8px;
+  border:none;background:none;cursor:pointer;flex:none;color:var(--ink)}
+.swtrack{position:relative;width:44px;height:26px;border-radius:999px;background:var(--line);
+  border:1.5px solid var(--line);transition:background .15s,border-color .15s;flex-shrink:0}
+.swknob{position:absolute;top:2px;left:2px;width:19px;height:19px;border-radius:50%;background:var(--bg);
+  box-shadow:0 1px 3px rgba(0,0,0,.28);transition:transform .15s}
+.swbtn[aria-checked="true"] .swtrack{background:var(--ink);border-color:var(--ink)}
+.swbtn[aria-checked="true"] .swknob{transform:translateX(18px)}
+.swlbl{font-size:12.5px;font-weight:700;min-width:34px;text-align:left;color:var(--ink2)}
+.swbtn[aria-checked="true"] .swlbl{color:var(--ink)}
+.swbtn:disabled{opacity:.45;cursor:not-allowed}
+
+/* Scrollable modal with pinned header/footer and scroll-edge shadows */
+.modal{max-height:86dvh;padding:0;display:flex;flex-direction:column;overflow:hidden}
+.modal h3{margin:0;padding:18px 20px 12px;border-bottom:1px solid var(--line);flex-shrink:0}
+.modal .mbody{flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:14px 20px;overscroll-behavior:contain;
+  background:
+    linear-gradient(var(--bg2) 30%, rgba(0,0,0,0)) center top,
+    linear-gradient(rgba(0,0,0,0), var(--bg2) 70%) center bottom,
+    radial-gradient(farthest-side at 50% 0, rgba(0,0,0,.16), rgba(0,0,0,0)) center top,
+    radial-gradient(farthest-side at 50% 100%, rgba(0,0,0,.16), rgba(0,0,0,0)) center bottom;
+  background-repeat:no-repeat;
+  background-size:100% 34px, 100% 34px, 100% 12px, 100% 12px;
+  background-attachment:local, local, scroll, scroll}
+.modal .mrow2{margin:0;padding:12px 20px 16px;border-top:1px solid var(--line);flex-shrink:0;background:var(--bg2)}
+

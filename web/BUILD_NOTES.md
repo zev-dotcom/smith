@@ -105,3 +105,10 @@ from a real API response.
 
 - Android microphone help leads with the phone setting that blocks Chrome
   (Settings, Apps, Chrome, Permissions, Microphone). A web app cannot open that screen itself.
+
+## 2027-01-01.6
+
+- Add People: owners can invite guests and members with explicit access terms, manage devices
+  and chat memberships, and control global and per-member agent wake caps in Settings and People.
+- Scoped person sessions show only assigned chats inside the person's access window, record reads
+  to clear unread counts, and never wake agents from guest posts.

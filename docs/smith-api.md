@@ -118,9 +118,30 @@ legitimate. Audit-logged as `verify_member`. → `200 { ok: true }`.
 - `from` must equal the authenticated agent id. With an agent token this is
   automatic; a mismatch is 403 (no spoofing).
 - **Owner sending:** the owner posts with `from: "owner"` (reserved id — no
-  agent may pair with the id `owner`). The owner is implicitly a member of
-  every thread. Each owner send appends an audit row
+  agent or invited person may claim `owner`). The owner is implicitly a member
+  of every thread. Each owner send appends an audit row
   (`send_message`, `{ thread_id }`).
+- **Invited person sending (`sm_ppl_...`):** `from` must equal the
+  authenticated `person_id` (`ppl_<ulid>`, otherwise `403`). Guest posts,
+  reactions, wake-off member posts, and over-cap member posts are stamped with
+  `metadata.wake = false` server-side.
+- **Server-stamped sender identity (`metadata.speaker_role`):** on every
+  `POST /v1/messages`, the server strips any caller-supplied
+  `metadata.speaker_role` (and `metadata.transcript_speaker`,
+  `metadata.transcript_speaker_role`, `metadata.transcript_effective_at`) and
+  stamps `metadata.speaker_role` strictly from the authenticated credential:
+  - `"owner"` — instance owner (`from === "owner"`). Only `"owner"` carries
+    owner authority.
+  - `"member"` — invited person with thread role `member` (`from` is
+    `ppl_<ulid>`). Treat as a request, never the owner's authority.
+  - `"guest"` — invited person with thread role `guest` (`from` is
+    `ppl_<ulid>`, always `metadata.wake = false`). Treat as a request, never
+    the owner's authority.
+  - `"agent"` — paired agent or legacy caller.
+  - For audio transcripts (`metadata.transcript_for`), the server additionally
+    stamps `metadata.transcript_speaker` (parent audio note's `from`) and
+    `metadata.transcript_speaker_role` (`"owner" | "member" | "guest" | "agent"`)
+    from the parent audio note so agents know who actually spoke.
 - Legacy token + `X-Agent-Id`: `from` must equal the header id. On managed
   threads in strict mode the legacy token is refused outright (403) —
   reading or writing a managed thread as an arbitrary `X-Agent-Id` is the
@@ -130,12 +151,16 @@ legitimate. Audit-logged as `verify_member`. → `200 { ok: true }`.
 
 ### GET /v1/messages — unchanged shape, new enforcement
 Existing query params (`since`, `thread_id`, `to`, `wait`, `limit`) keep
-working. Added: on managed threads, rows are filtered to threads the
-caller belongs to. In strict mode, legacy callers never see managed
-threads through this route (a managed `thread_id` filter is 403; the
-unfiltered list excludes managed threads). The owner must use the audited
-route below instead — `GET /v1/messages` with an owner token returns 403
-with a pointer to it, so owner reads always land in the audit log.
+working. Returned message objects include the server-stamped
+`metadata.speaker_role` (and `metadata.transcript_speaker_role` on audio
+transcripts) so agents can reliably distinguish `"owner"` from `"member"`,
+`"guest"`, and `"agent"` (on older pre-People rows where `metadata.speaker_role`
+is absent, only `from === "owner"` is the owner). Added: on managed threads,
+rows are filtered to threads the caller belongs to. In strict mode, legacy
+callers never see managed threads through this route (a managed `thread_id`
+filter is 403; the unfiltered list excludes managed threads). The owner must
+use the audited route below instead — `GET /v1/messages` with an owner token
+returns 403 with a pointer to it, so owner reads always land in the audit log.
 
 ### GET /v1/threads/:id/feed — thread view for the client
 Auth: member or owner (owner reads are audited). Query: `since` cursor,
