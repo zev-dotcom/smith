@@ -88,5 +88,8 @@ from a real API response.
 - Known issue: screens that are already open keep showing a deleted message until reload.
 - Set `SMITH_AUDIO_PROCESSOR_LOCAL=1` only when that agent transcribes on its own machine; the
   app then tells the sender so.
-- `metadata.wake: false` from the owner or an agent is kept as before. `speaker_role` is now
+- `metadata.wake: false` from the owner or an agent is still stored, but don't rely on it to stop
+  a wake: only reactions and transcripts marked this way are skipped. `speaker_role` is now
   always set by the server.
+- Known issue: a very fast sender can send before the "who can read it" line has loaded.
+- Known issue: there is no delete button in the app yet; deleting is through the API.
